@@ -8,7 +8,7 @@
   },
   "id": "jayden.random-level-generator",
   "name": "Random Level Generator",
-  "version": "v1.1.0",
+  "version": "v1.2.0",
   "developer": "Jayden",
   "description": "Generate random, bot-verified levels right inside GD and play them instantly.",
   "resources": {
@@ -91,6 +91,22 @@
       "description": "30 units = 1 block. The generator never goes below 3.5 because its physics are an approximation of GD's.",
       "enable-if": "!forgiveness-auto"
     },
+    "t-pacing": {
+      "type": "title",
+      "name": "Pacing"
+    },
+    "main-level-pacing": {
+      "type": "bool",
+      "name": "Pace like the main levels",
+      "default": true,
+      "description": "Section lengths, which gamemodes appear, and how often speed, size and gravity change all follow the official levels for the chosen difficulty (1 = Stereo Madness, 10 = Deadlocked). Turn off to use the section lengths below."
+    },
+    "main-level-jumps": {
+      "type": "bool",
+      "name": "Use main-level jumps",
+      "default": true,
+      "description": "Build cube parts out of jumps taken from the official levels, recorded with study mode."
+    },
     "t-modes": {
       "type": "title",
       "name": "Gamemodes"
@@ -158,7 +174,7 @@
     "speed-05": {
       "type": "bool",
       "name": "0.5x speed",
-      "default": false
+      "default": true
     },
     "speed-1": {
       "type": "bool",
@@ -215,7 +231,8 @@
         "slider-step": 1,
         "arrows": true,
         "big-arrows": false
-      }
+      },
+      "enable-if": "!main-level-pacing"
     },
     "section-max": {
       "type": "int",
@@ -228,7 +245,8 @@
         "slider-step": 1,
         "arrows": true,
         "big-arrows": false
-      }
+      },
+      "enable-if": "!main-level-pacing"
     },
     "mini-chance": {
       "type": "float",

@@ -1,5 +1,6 @@
 // C++ port of the GD Level Generator core (physics sim, path-first generator, verification, export).
 #include "Generator.hpp"
+#include "JumpUnits.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -25,7 +26,7 @@ constexpr double SPEED_VX[5] = { 251.16, 311.58, 387.42, 468.0, 576.0 };
 constexpr int SPEED_HEADER[5] = { 1, 0, 2, 3, 4 };
 constexpr int SPEED_PORTAL[5] = { 200, 201, 202, 203, 1334 };
 constexpr int MODE_PORTAL[MODE_COUNT] = { 12, 13, 47, 111, 660, 745, 1331, 1933 };
-constexpr double G = 2794, JV = 595;
+constexpr double JV = 595;
 inline bool ceilOK(int m) { return m != CUBE && m != ROBOT; }
 inline bool groundMode(int m) { return m == CUBE || m == ROBOT || m == BALL || m == SPIDER; }
 inline double bound(int m) {
@@ -84,6 +85,7 @@ struct Obj {
     int i = -1; bool gone = false; unsigned stamp = 0;
     int vid = 0, fx = 0, fy = 0; Slope sl = SL_NONE; bool hang = false; int col = INT_MIN;
     int trigCh = 0; int rgb[3] = { 0, 0, 0 };
+    double sc = 1;
 };
 HB box(double x, double y, double hw, double hh) { return { x - hw, x + hw, y - hh, y + hh }; }
 
@@ -149,6 +151,44 @@ Obj colorTrig(double x, double y, int ch, std::array<int, 3> rgb) { Obj o; o.id 
 Obj trig(int id, double x, double y) { Obj o; o.id = id; o.x = x; o.y = y; o.cat = TRIGGER; return o; }
 } // namespace mk
 
+// ---------- jump units mined from the main levels ----------
+struct UObj { int id; double dx, dy; bool anc; double hx, hy, hw, hh, rad; int rot, fx, fy; double sc; char cat; };
+struct Unit { int band, mini, speed; bool jump; double x0, landX; int dL; double maxDx; std::vector<UObj> objs; bool hasOrb = false, hasPad = false, hasHazard = false; };
+std::vector<Unit> const& units() {
+    static std::vector<Unit> lib = [] {
+        std::vector<Unit> out;
+        for (int i = 0; i < JUMP_UNIT_COUNT; i++) {
+            std::string line = JUMP_UNITS[i];
+            auto semi = line.find(';');
+            Unit u{};
+            char kind = 'j';
+            std::sscanf(line.c_str(), "%d,%d,%d,%c,%lf,%d,%lf", &u.band, &u.mini, &u.speed, &kind, &u.x0, &u.dL, &u.landX);
+            u.jump = kind == 'j';
+            u.maxDx = u.landX;
+            size_t pos = semi + 1;
+            while (semi != std::string::npos && pos < line.size()) {
+                size_t end = line.find('|', pos);
+                std::string tok = line.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+                UObj o{}; int anc = 0; char cat = 'S';
+                if (std::sscanf(tok.c_str(), "%d,%lf,%lf,%d,%lf,%lf,%lf,%lf,%lf,%d,%d,%d,%lf,%c", &o.id, &o.dx, &o.dy, &anc, &o.hx, &o.hy, &o.hw, &o.hh,
+                        &o.rad, &o.rot, &o.fx, &o.fy, &o.sc, &cat) == 14) {
+                    o.anc = anc; o.cat = cat;
+                    u.objs.push_back(o);
+                    u.maxDx = std::max(u.maxDx, o.dx + o.hx + o.hw);
+                    if (cat == 'O') u.hasOrb = true;
+                    if (cat == 'P') u.hasPad = true;
+                    if (cat == 'H') u.hasHazard = true;
+                }
+                if (end == std::string::npos) break;
+                pos = end + 1;
+            }
+            out.push_back(std::move(u));
+        }
+        return out;
+    }();
+    return lib;
+}
+
 // ---------- physics ----------
 struct State {
     double x = 0, y = 0, vy = 0; int gs = 1; int mode = CUBE; int speed = 1; double vx = SPEED_VX[1];
@@ -158,18 +198,27 @@ struct State {
     bool hasUsed(int i) const { for (int k = 0; k < nUsed; k++) if (used[k] == i) return true; return false; }
     void pushUsed(int i) { if (nUsed == 8) { for (int k = 1; k < 8; k++) used[k - 1] = used[k]; nUsed = 7; } used[nUsed++] = i; }
 };
-struct Params { double hs, g = 0, jump = 0, maxFall = 0, up = 0, down = 0, maxUp = 0, maxDown = 0, slope = 0; };
+// Physics measured from the study recordings of all 22 main levels (units/s and units/s^2; 1 block = 30 units).
+// Ship and UFO accelerate differently above and below 108 u/s in the direction away from gravity ("fast" values).
+struct Params {
+    double hs, g = 0, gFast = 0, jump = 0, maxFall = 0, up = 0, upFast = 0, down = 0, downFast = 0, maxUp = 0, maxDown = 0, slope = 0, flipV = 0;
+};
+constexpr double FAST_V = 108;
 Params params(State const& s) {
-    bool m = s.mini; Params p; p.hs = s.mode == WAVE ? (m ? 5 : 8) : (m ? 9 : 15);
+    bool m = s.mini; Params p;
+    p.hs = s.mode == WAVE ? (m ? 3 : 5) : s.mode == SPIDER ? (m ? 8.1 : 13.5) : (m ? 9 : 15);
     switch (s.mode) {
-        case CUBE: p.g = G; p.jump = JV * (m ? 0.82 : 1); p.maxFall = 810; break;
-        case ROBOT: p.g = G * 0.87; p.jump = JV * (m ? 0.74 : 0.9); p.maxFall = 810; break;
-        case SHIP: p.up = m ? 1650 : 1350; p.down = m ? 1450 : 1150; p.maxUp = m ? 430 : 380; p.maxDown = m ? 500 : 440; break;
-        case UFO: p.g = m ? 1500 : 1320; p.jump = m ? 285 : 310; p.maxFall = m ? 380 : 345; break;
-        case BALL: p.g = G * (m ? 0.7 : 0.6); p.maxFall = 690; break;
+        case CUBE: p.g = 2799; p.jump = m ? 477 : 596; p.maxFall = 810; break;
+        case ROBOT: p.g = 2514; p.jump = m ? 244 : 305; p.maxFall = 810; break;
+        case SHIP:
+            if (m) { p.up = 1646; p.upFast = 1309; p.down = 1050; p.downFast = 1581; p.maxUp = 508; p.maxDown = 407; }
+            else { p.up = 1400; p.upFast = 1115; p.down = 894; p.downFast = 1335; p.maxUp = 432; p.maxDown = 346; }
+            break;
+        case UFO: p.g = m ? 1309 : 1115; p.gFast = m ? 1970 : 1672; p.jump = m ? 359 : 371; p.maxFall = m ? 407 : 346; break;
+        case BALL: p.g = 1672; p.maxFall = 810; p.flipV = m ? 166 : 188; break;
         case WAVE: p.slope = m ? 2 : 1; break;
-        case SPIDER: p.g = G; p.maxFall = 810; break;
-        case SWING: p.g = G * (m ? 0.6 : 0.5); p.maxFall = m ? 500 : 470; break;
+        case SPIDER: p.g = 1672; p.maxFall = 810; break;
+        case SWING: p.g = m ? 1309 : 1115; p.maxFall = m ? 407 : 432; break;
     }
     return p;
 }
@@ -195,26 +244,35 @@ bool circHit(State const& s, double hs, Obj const& o, double m) {
     return dx * dx + dy * dy < r * r;
 }
 void grav(State& s, Params const& p) {
-    s.vy -= s.gs * p.g * DT;
+    double g = (p.gFast > 0 && s.vy * s.gs >= FAST_V) ? p.gFast : p.g;
+    s.vy -= s.gs * g * DT;
     if (s.gs > 0) { if (s.vy < -p.maxFall) s.vy = -p.maxFall; } else if (s.vy > p.maxFall) s.vy = p.maxFall;
 }
+// Orb and pad launch speeds measured per gamemode (yellow / pink / red orb, yellow / pink pad).
 bool applyOrb(State& s, Obj const& o, Params const& p) {
-    double k = o.id == ORB_P ? 0.72 : o.id == ORB_R ? 1.37 : 1, v;
+    int kind = o.id == ORB_P ? 1 : o.id == ORB_R ? 2 : 0;
+    double v;
     switch (s.mode) {
-        case CUBE: v = JV * k * (s.mini ? 0.82 : 1); break;
-        case ROBOT: v = JV * k * 0.9; break;
-        case UFO: v = p.jump * k * 1.15; break;
-        case SHIP: v = JV * k * 0.55; break;
-        case BALL: case SWING: v = JV * k * 0.7; break;
-        case SPIDER: v = JV * k * 0.9; break;
+        case CUBE: { static const double n[3] = { 605, 437, 832 }, mi[3] = { 481, 346, 659 }; v = (s.mini ? mi : n)[kind]; break; }
+        case ROBOT: { static const double n[3] = { 545, 432, 761 }; v = n[kind] * (s.mini ? 0.8 : 1); break; }
+        case BALL: case SWING: { static const double n[3] = { 421, 324, 577 }; v = n[kind] * (s.mini ? 0.85 : 1); break; }
+        case SPIDER: { static const double n[3] = { 421, 308, 577 }; v = n[kind]; break; }
+        case UFO: { static const double k[3] = { 1.15, 0.83, 1.58 }; v = p.jump * k[kind]; break; }
+        case SHIP: { static const double k[3] = { 0.55, 0.4, 0.75 }; v = JV * k[kind]; break; }
         default: return false;
     }
     s.vy = s.gs * v; s.boost = 0; return true;
 }
 void applyPad(State& s, Obj const& o) {
-    double k = o.id == PAD_P ? 0.93 : 1.43;
-    double f = s.mode == SHIP ? 0.6 : (s.mode == UFO || s.mode == BALL || s.mode == SWING) ? 0.75 : 1;
-    s.vy = s.gs * JV * k * (s.mini ? 0.85 : 1) * f; s.grounded = false; s.boost = 0;
+    bool pink = o.id == PAD_P;
+    double v;
+    switch (s.mode) {
+        case CUBE: v = s.mini ? (pink ? 448 : 691) : (pink ? 562 : 864); break;
+        case ROBOT: v = (pink ? 562 : 864) * (s.mini ? 0.8 : 1); break;
+        case SHIP: v = pink ? 330 : 511; break;
+        default: v = (pink ? 362 : 518) * (s.mini ? 0.85 : 1); break; // ball, spider, ufo, swing
+    }
+    s.vy = s.gs * v; s.grounded = false; s.boost = 0;
 }
 void resize(State& s, double oldHs) { double nh = params(s).hs; if (nh != oldHs) s.y += s.gs * (nh - oldHs); }
 void applyPortal(State& s, Eff const& e) {
@@ -259,18 +317,18 @@ State& step(State& s, int held, World& W, double margin, std::vector<Obj*>& Q) {
             if (held && s.grounded && !orbUsed) { s.vy = gs * p.jump; s.grounded = false; s.buf = false; }
             grav(s, p); break;
         case ROBOT:
-            if (held && s.grounded && !orbUsed) { s.vy = gs * p.jump; s.grounded = false; s.buf = false; s.boost = 0.22; }
+            if (held && s.grounded && !orbUsed) { s.vy = gs * p.jump; s.grounded = false; s.buf = false; s.boost = 0.275; } // hold extends the jump up to 0.275 s
             if (held && s.boost > 0 && s.vy * gs > 0) s.boost -= DT; else { s.boost = 0; grav(s, p); }
             break;
         case SHIP:
-            s.vy += gs * (held ? p.up : -p.down) * DT;
+            { bool fast = s.vy * gs >= FAST_V; s.vy += gs * (held ? (fast ? p.upFast : p.up) : -(fast ? p.downFast : p.down)) * DT; }
             if (gs > 0) s.vy = std::max(-p.maxDown, std::min(p.maxUp, s.vy)); else s.vy = std::max(-p.maxUp, std::min(p.maxDown, s.vy));
             break;
         case UFO:
             if (s.buf && !orbUsed) { s.vy = gs * p.jump; s.buf = false; s.grounded = false; }
             grav(s, p); break;
         case BALL:
-            if (s.buf && s.grounded && !orbUsed) { s.gs = -gs; s.vy = -s.gs * 81; s.buf = false; s.grounded = false; }
+            if (s.buf && s.grounded && !orbUsed) { s.gs = -gs; s.vy = -s.gs * p.flipV; s.buf = false; s.grounded = false; }
             grav(s, p); break;
         case WAVE:
             s.vy = (held ? 1 : -1) * gs * s.vx * p.slope; break;
@@ -332,7 +390,7 @@ Derived derive(Config const& cfg) {
     auto L = [&](double a, double b) { return a + (b - a) * D.t; };
     D.minWin = (int)jround(L(40, 14)); D.maxSpikes = D.d <= 2 ? 2 : 3; D.towers = cfg.features.towers && D.d >= 4;
     D.landMin = D.d <= 3 ? 3 : D.d <= 6 ? 2 : 1; D.runMin = D.d <= 3 ? 1 : 0; D.runMax = (int)jround(L(4, 1));
-    D.gap = L(72, 16); D.ballGap = D.d <= 4 ? 6 : D.d <= 7 ? 5 : 4; D.dwellMin = L(0.55, 0.14); D.dwellMean = L(1.1, 0.35);
+    D.gap = L(70, 30); D.ballGap = D.d <= 4 ? 6 : D.d <= 7 ? 5 : 4; D.dwellMin = L(0.35, 0.12); D.dwellMean = L(0.8, 0.3); // flying parts: per-side clearance around the route, measured ~70 at Easy, ~30 at Demon
     D.density = std::max(0.0, std::min(1.0, L(0.35, 0.95) * cfg.density)); D.segMin = L(0.55, 0.16); D.segMax = L(1.3, 0.45);
     D.classic = cfg.classic; D.gapCols[0] = (int)jround(L(6, 2)); D.gapCols[1] = (int)jround(L(10, 4));
     D.margin = std::max(3.5, cfg.margin < 0 ? L(9, 3.5) : cfg.margin); // never below 3.5: covers the sim-vs-GD physics gap
@@ -373,7 +431,7 @@ using Span = std::unordered_map<int, std::pair<double, double>>;
 
 struct Pattern {
     std::string type; std::vector<Obj> objs; int hz = 0, ls = 0, le = 0, Hn = 0; int orb = -1;
-    bool autoP = false, floatLand = false; int narrow = -1; // -1 undefined (modern), 0 false, 1 true
+    bool autoP = false, floatLand = false, fromUnit = false; int narrow = -1; // -1 undefined (modern), 0 false, 1 true
 };
 
 constexpr double NIL = std::numeric_limits<double>::quiet_NaN();
@@ -385,6 +443,7 @@ struct Gen {
     Seq held; int tick = 0; int C = 0; int H = 0; State st; Spec spec0; Pal colors0;
     std::vector<Section> sections; std::vector<int> windows; Span span; bool floating = false, lastNarrow = false;
     bool flip = false; double Yc = 0; int flipStart = 0; double flipEnd = 0; std::vector<std::pair<int, int>> flipCols;
+    std::map<std::string, int> use;
     std::vector<int> allowedModes, allowedSpeeds; std::vector<double> grid; double endX = 0;
 
     Gen(Config c) : cfg(std::move(c)), R(cfg.seed), D(derive(cfg)) {}
@@ -427,6 +486,9 @@ struct Gen {
             for (uint8_t h : seq) { step(st, h, W, D.margin, Q); track(st); held.push_back(h ? 1 : 0); tick++; if (st.dead) { ok = false; break; } }
             if (ok) return true;
             int k = st.killer;
+#ifdef GDGEN_DEBUG
+            { Obj* ko = W.at(k); std::fprintf(stderr, "  commit death mode=%d x=%.1f y=%.1f vy=%.1f gs=%d killer=%d id=%d at %.0f,%.0f\n", st.mode, st.x, st.y, st.vy, st.gs, k, ko ? ko->id : -1, ko ? ko->x : 0, ko ? ko->y : 0); }
+#endif
             st = snap; held.resize(hl); tick = tk;
             if (k >= 0) W.remove(W.at(k)); else break;
         }
@@ -449,9 +511,11 @@ struct Gen {
             double tgt = m->tgt;
             switch (s.mode) {
                 case SHIP: {
-                    if (i - m->last < 5) return m->held;
+                    // human-like taps: minimum hold / release from the recordings, and a dead zone so it does not jitter
+                    if (i - m->last < (m->held ? 14 : 20)) return m->held;
                     double want = std::max(-240.0, std::min(240.0, (tgt - s.y) * 4));
-                    int h = ((want - s.vy) * up > 0) ? 1 : 0;
+                    double err = (want - s.vy) * up;
+                    int h = err > 45 ? 1 : err < -45 ? 0 : m->held;
                     if (h != m->held) { m->held = h; m->last = i; }
                     return m->held;
                 }
@@ -648,6 +712,67 @@ struct Gen {
         return true;
     }
 
+    // A jump taken from the main levels: placed on the current floor, real hitboxes, verified by searchJump like any pattern.
+    bool makePatternUnit(bool nearEnd, int attempt, Pattern& P) {
+        if (flip || floating || st.mode != CUBE) return false;
+        auto const& lib = units();
+        int maxH = nearEnd ? std::min(2, cfg.maxHeight) : std::max(0, std::min(6, cfg.maxHeight));
+        auto& F = cfg.features;
+        std::vector<std::pair<int, double>> pool;
+        for (int i = 0; i < (int)lib.size(); i++) {
+            auto const& u = lib[i];
+            if (u.mini != (st.mini ? 1 : 0) || u.speed != st.speed) continue;
+            int Hn = H + u.dL;
+            if (Hn < 0 || Hn > maxH) continue;
+            if (u.band > D.d + 1) continue;
+            if (u.hasOrb && !(F.orbYellow || F.orbPink)) continue;
+            if (u.hasPad && !(F.padYellow || F.padPink)) continue;
+            if (u.hasHazard && !F.spikes && !F.saws) continue;
+            double w = std::exp(-0.7 * std::abs(u.band - D.d)) * (u.hasOrb ? 1.3 : 1);
+            pool.push_back({ i, w });
+        }
+        if (pool.size() < 3) { use["~unit: pool too small"]++; return false; }
+        auto const& u = lib[R.weighted(pool)];
+        // flat ground before the jump, as measured in the main levels (median about half a column at every difficulty)
+        int r = lastNarrow ? 0 : R.weighted<int>({ { 0, 0.45 }, { 1, 0.3 }, { 2, 0.17 }, { 3, 0.08 } });
+        int Hc = H, baseCol = C + r;
+        double X0 = baseCol * U, S0 = Hc * U;
+        auto& objs = P.objs;
+        int takeoffCol = baseCol + (int)std::floor((u.x0 + 15) / U);
+        for (int c = C; c <= takeoffCol; c++) surfCol(c, Hc, &objs);
+        double cropX = u.landX + 30;   // everything past the landing belongs to RobTop's next jump
+        for (auto const& o : u.objs) {
+            if (o.dx > cropX) continue;
+            if (o.cat == 'H' && o.rad > 0 && !F.saws) continue;
+            if (o.cat == 'H' && o.rad == 0 && !F.spikes) continue;
+            if (o.cat == 'O' && ((o.id == ORB_P && !F.orbPink) || (o.id != ORB_P && !F.orbYellow))) continue;
+            if (o.cat == 'P' && ((o.id == PAD_P && !F.padPink) || (o.id != PAD_P && !F.padYellow))) continue;
+            Obj ob; ob.id = o.id; ob.x = X0 + o.dx; ob.y = o.anc ? o.dy : S0 + o.dy; ob.rot = o.rot; ob.fx = o.fx; ob.fy = o.fy; ob.sc = o.sc;
+            ob.cat = o.cat == 'S' ? SOLID : o.cat == 'H' ? HAZARD : o.cat == 'O' ? ORB : PAD;
+            ob.r = o.rad; ob.hasHb = true;
+            ob.hb = { ob.x + o.hx, ob.x + o.hx + o.hw, ob.y + o.hy, ob.y + o.hy + o.hh };
+            if (ob.hb.y0 < -1) continue;   // under a platform that now sits lower: unreachable, leave it out
+            if (ob.hb.y1 > 290) continue;
+            objs.push_back(ob);
+            if (ob.cat == ORB && P.orb < 0) P.orb = (int)objs.size() - 1;
+        }
+        P.type = u.jump ? "unit" : (u.hasPad ? "unit-pad" : "drop");
+        P.fromUnit = true;
+        P.hz = takeoffCol + 1;
+        P.Hn = Hc + u.dL;
+        P.ls = (int)std::floor((X0 + u.landX - 15) / U);
+        P.le = (int)std::floor((X0 + u.landX + 15) / U) + 1;
+        // make sure the landing surface continues up to where the generator takes over
+        for (int c = P.ls; c < P.le; c++) {
+            bool has = false;
+            for (auto const& ob : objs) if (ob.cat == SOLID && std::fabs(ob.hb.y1 - P.Hn * U) < 0.6 && ob.hb.x0 < c * U + 29 && ob.hb.x1 > c * U + 1) has = true;
+            if (!has) surfCol(c, P.Hn, &objs);
+        }
+        P.autoP = !u.jump;
+        P.narrow = 0;
+        return true;
+    }
+
     void hangSpikes(int c0, int c1) {
         // Dry Out style hanging spikes above the route, kept clear of the bot's arc
         if (!D.classic || !cfg.features.spikes || !cfg.features.ceilSpikes) return;
@@ -707,12 +832,20 @@ struct Gen {
         if (cands.empty()) return res;
         std::vector<Seq> okSeq(cands.size()); std::vector<bool> ok(cands.size(), false);
         for (size_t k = 0; k < cands.size(); k++) {
-            auto& c = cands[k]; State s1 = c.s; step(s1, 1, W, D.margin, Q);
+            auto& c = cands[k];
             if (!orbObj) {
-                State sf = s1; int f = finish(sf, TPS * 3);
-                if (f >= 0) { Seq q(c.i, 0); q.push_back(1); q.insert(q.end(), f, 0); okSeq[k] = q; ok[k] = true; }
+                // the robot's height comes from holding (up to 0.275 s); try a few hold lengths, longest first
+                static const std::vector<int> CUBE_HOLD = { 1 }, ROBOT_HOLD = { 66, 50, 34, 18, 1 };
+                for (int hd : st.mode == ROBOT ? ROBOT_HOLD : CUBE_HOLD) {
+                    State s1 = c.s; bool dead = false;
+                    for (int t = 0; t < hd && !dead; t++) { step(s1, 1, W, D.margin, Q); dead = s1.dead; }
+                    if (dead) continue;
+                    State sf = s1; int f = finish(sf, TPS * 3);
+                    if (f >= 0) { Seq q(c.i, 0); q.insert(q.end(), hd, 1); q.insert(q.end(), f, 0); okSeq[k] = q; ok[k] = true; break; }
+                }
                 continue;
             }
+            State s1 = c.s; step(s1, 1, W, D.margin, Q);
             { State sf = s1; if (finish(sf, TPS * 3) >= 0) continue; } // orb would be pointless from this jump
             struct Sub { bool good; int n, f; };
             std::vector<Sub> sub;
@@ -797,27 +930,41 @@ struct Gen {
         while (tick < endTick && guard++ < 400) {
             bool nearEnd = endTick - tick < 1.8 * TPS;
             if (flip && !floating && (tick > flipEnd || endTick - tick < 3 * TPS)) exitFlip();
-            else if (D.classic && cfg.features.gravity && !flip && !floating && H == 0 && endTick - tick > 6 * TPS && R.chance(0.25)) enterFlip();
+            else if (D.classic && cfg.features.gravity && !flip && !floating && H == 0 && endTick - tick > 6 * TPS && R.chance(cubeFlipChance())) enterFlip();
             bool done = false;
             for (int attempt = 0; attempt < 8 && !done; attempt++) {
                 Pattern pat;
-                bool okp = D.classic ? makePatternClassic(nearEnd, attempt, pat) : makePattern(nearEnd, attempt, pat);
+                bool okp = false;
+                if (D.classic && cfg.mainLevelUnits && attempt < 5 && R.chance(0.85)) okp = makePatternUnit(nearEnd, attempt, pat);
+                if (!okp) { pat = Pattern(); okp = D.classic ? makePatternClassic(nearEnd, attempt, pat) : makePattern(nearEnd, attempt, pat); }
                 if (!okp) break;
                 std::vector<Obj*> added; Obj* orbObj = nullptr;
                 for (size_t k = 0; k < pat.objs.size(); k++) { Obj* o = W.add(pat.objs[k]); added.push_back(o); if ((int)k == pat.orb) orbObj = o; }
                 std::vector<Obj*> temp;
                 for (int c = pat.le; c < pat.le + 10; c++) { std::vector<Obj> tb; surfCol(c, pat.Hn, &tb); for (auto& b : tb) { Obj* o = W.add(b); o->col = c; temp.push_back(o); } }
+                // main-level jumps are known to be fair, and the physics and hitboxes are now measured, so they need less padding
+                double savedMargin = D.margin;
+                bool isUnit = pat.fromUnit;
+                if (isUnit) D.margin = std::max(2.0, D.margin * 0.5);
                 JumpRes res = searchJump(pat, orbObj);
+                if (pat.fromUnit) use[res.ok ? "~unit: jump found" : "~unit: no jump"]++;
                 if (pat.narrow != 0) for (Obj* o : temp) W.remove(o);
-                if (res.ok && commit(res.seq)) {
+                bool committed = res.ok && commit(res.seq);
+                D.margin = savedMargin;
+                if (committed) {
                     C = pat.le; H = pat.Hn; floating = pat.floatLand; lastNarrow = pat.narrow == 1;
                     // open landing: keep the stand-in floor the bot actually used, drop the rest
                     if (pat.narrow == 0) { int need = (int)std::ceil((st.x + params(st).hs) / U) + 1; for (Obj* o : temp) if (o->col >= need) W.remove(o); C = std::max(C, need); }
                     if (std::isfinite(res.win)) windows.push_back((int)res.win);
+                    use[pat.fromUnit ? "unit:" + pat.type : pat.type]++;
                     done = true;
                 } else { for (Obj* o : added) W.remove(o); for (Obj* o : temp) W.remove(o); }
             }
-            if (!done) { runCols(2); floating = false; lastNarrow = false; }
+            if (!done) {
+#ifdef GDGEN_DEBUG
+                std::fprintf(stderr, "  run: x=%.0f y=%.1f gs=%d grounded=%d H=%d C=%d flip=%d floating=%d lastNarrow=%d\n", st.x, st.y, st.gs, st.grounded, H, C, flip, floating, lastNarrow);
+#endif
+                runCols(2); floating = false; lastNarrow = false; use["(run)"]++; }
         }
         if (flip) exitFlip();
         hangSpikes(c0sec, C);
@@ -882,7 +1029,7 @@ struct Gen {
         Ctl ctl = makeCtl(o);
         auto [sim, ec] = planFlight(s0, [&] { return ctl; }, endCol); endCol = ec;
         Span sp = spanOf(sim.path);
-        double gap = D.gap * (mode == WAVE ? 0.75 : 1);
+        double gap = D.gap;
         std::map<int, double> ft, cb;
         for (int c = C; c < endCol; c++) {
             auto it = sp.find(c); if (it == sp.end()) continue;
@@ -1032,7 +1179,7 @@ struct Gen {
             }
             return have;
         };
-        double gap = D.gap * 1.15 + 6; bool spk = cfg.features.spikes; double M = D.margin + 1;
+        double gap = D.gap + 4; bool spk = cfg.features.spikes; double M = D.margin + 1;
         int c = C + 3;
         while (c < endCol - 3) {
             std::pair<double, double> r1, r2, rw;
@@ -1108,6 +1255,9 @@ struct Gen {
     // Ball the way the official levels do it: a spike-lined tunnel and short floating platforms you flip between.
     bool ballTunnelSection(double endTick) {
         double hs = params(st).hs, TOP = bound(BALL);
+#ifdef GDGEN_DEBUG
+        std::fprintf(stderr, " ballTunnel start x=%.0f y=%.1f gs=%d grounded=%d H=%d C=%d\n", st.x, st.y, st.gs, st.grounded, H, C);
+#endif
         double endXs = st.x + st.vx * (endTick - tick) / TPS; int endCol = (int)std::ceil(endXs / U) + 1;
         std::vector<Obj*> added; int snapC = C;
         auto put = [&](Obj const& o) { Obj* r = W.add(o); added.push_back(r); return r; };
@@ -1188,6 +1338,9 @@ struct Gen {
         std::vector<int> ballOrbs; if (cfg.features.orbYellow) ballOrbs.push_back(ORB_Y); if (cfg.features.orbPink) ballOrbs.push_back(ORB_P);
         double F = s0.grounded && s0.gs > 0 ? std::min(2, H) * U : 0;
         double T = std::min(240.0, F + D.ballGap * U); if (T - F < 4 * U) F = std::max(0.0, T - 4 * U);
+#ifdef GDGEN_DEBUG
+        std::fprintf(stderr, " surfaceClassic start x=%.0f y=%.1f gs=%d grounded=%d H=%d F=%.0f T=%.0f C=%d\n", st.x, st.y, st.gs, st.grounded, H, F, T, C);
+#endif
         std::map<int, double> fTop, cBot; std::set<int> busy; int c0 = C;
         int c = C, chunkNo = 0;
         auto colGeom = [&](int cc, double f, double t, std::vector<Obj>& objs, bool noFloor) {
@@ -1197,7 +1350,7 @@ struct Gen {
         struct SolveRes { Seq seq; int flips; std::set<int> usedOrbs; };
         auto solve = [&](int cEnd, bool needFloorEnd, std::vector<Obj*> const& orbs, SolveRes& out) {
             for (int a = 0; a < 48; a++) {
-                double dMin = std::max(D.dwellMin, R.range(0.12, 0.5)) * TPS, pFlip = 1 / (R.range(0.25, 1.1) * TPS), pOrb = R.range(0.3, 0.9);
+                double dMin = std::max(D.dwellMin, R.range(0.1, 0.35)) * TPS, pFlip = 1 / (R.range(0.12, 0.55) * TPS), pOrb = R.range(0.3, 0.9); // main levels: a flip every ~0.4 s
                 int last = -1000000000, hd = 0, flips = 0; std::set<int> usedOrbs;
                 State s = st; Seq seq;
                 for (int i = 0; i < TPS * 8; i++) {
@@ -1339,8 +1492,9 @@ struct Gen {
         bool groundNext = groundMode(next.mode);
         if (next.speed != cur.speed) { Eff e; e.speed = next.speed; list.push_back({ SPEED_PORTAL[next.speed], e }); }
         int gsNow = cur.gs;
-        if (groundNext && gsNow < 0) { Eff e; e.gs = 1; list.push_back({ GRAV_N, e }); gsNow = 1; }
+        // mode portal first: a swing / UFO could flip itself again between a gravity portal and the mode portal
         if (next.mode != cur.mode) { Eff e; e.mode = next.mode; list.push_back({ MODE_PORTAL[next.mode], e }); }
+        if (groundNext && gsNow < 0) { Eff e; e.gs = 1; list.push_back({ GRAV_N, e }); gsNow = 1; }
         int wantGs = groundNext ? 1 : (next.flip ? -1 : 1);
         if (gsNow != wantGs) { Eff e; e.gs = wantGs; list.push_back({ wantGs < 0 ? GRAV_F : GRAV_N, e }); }
         if (next.mini != cur.mini) { Eff e; e.mini = next.mini; list.push_back({ next.mini ? MINI : BIG, e }); }
@@ -1378,6 +1532,72 @@ struct Gen {
         return c0 * U;
     }
 
+    // Pacing measured from the main levels, by difficulty 1..10 (Stereo Madness .. Deadlocked).
+    struct Profile { double changesPerMin, cubeShare, miniPerMin, speedPerMin, cubeFlipsPerMin; };
+    Profile profile() const {
+        static const Profile T[10] = {
+            { 1.8, 0.77, 0, 0, 0 }, { 1.3, 0.87, 0, 0, 0 }, { 1.45, 0.84, 0, 0, 1.5 }, { 1.5, 0.87, 0, 0, 1.5 }, { 2.4, 0.80, 0, 0, 7 },
+            { 4.8, 0.37, 0, 0, 8 }, { 7.0, 0.45, 3.5, 2.5, 10 }, { 6.8, 0.48, 6.8, 2.8, 10 }, { 10.2, 0.48, 5.1, 3.4, 12 }, { 10.8, 0.31, 9.6, 10.8, 12 },
+        };
+        return T[std::clamp(D.d, 1, 10) - 1];
+    }
+    // which gamemodes the main levels use at this difficulty (intersected with the enabled ones)
+    std::vector<int> pacedModes() const {
+        std::vector<int> out;
+        for (int m : allowedModes) {
+            bool ok = m == CUBE || m == SHIP || (D.d >= 6 && (m == BALL || m == UFO || m == WAVE)) || D.d >= 7;
+            if (ok) out.push_back(m);
+        }
+        return out.empty() ? allowedModes : out;
+    }
+    double sectionSeconds(int mode) {
+        if (!cfg.mainPacing) {
+            static const double PACE[MODE_COUNT] = { 1, 0.8, 0.55, 0.55, 0.45, 0.75, 0.35, 0.65 };
+            return std::max(2.5, R.range(std::max(2.0, cfg.secMin), std::max(cfg.secMin + 0.1, cfg.secMax)) * (D.classic ? PACE[mode] : 1));
+        }
+        auto P = profile();
+        double avg = 60.0 / P.changesPerMin;
+        double mean = mode == CUBE ? 2 * P.cubeShare * avg : 2 * (1 - P.cubeShare) * avg;
+        return std::max(2.0, mean * R.range(0.6, 1.4));
+    }
+    Spec nextSpec() {
+        Spec next;
+        if (!cfg.mainPacing) {
+            std::vector<std::pair<int, double>> mw;
+            for (int m : allowedModes) if (m != st.mode) mw.push_back({ m, cfg.modes[m].w > 0 ? cfg.modes[m].w : 1 });
+            next.mode = allowedModes.size() > 1 ? R.weighted(mw) : allowedModes[0];
+            next.speed = R.chance(cfg.speedChange) ? R.pick(allowedSpeeds) : st.speed;
+            next.mini = R.chance(cfg.mini);
+            next.flip = !groundMode(next.mode) && R.chance(cfg.flip);
+            next.mirror = R.chance(cfg.mirror);
+        } else {
+            auto P = profile(); auto modes = pacedModes();
+            // main levels alternate: cube, something else, back to cube; the other modes in the proportions they are used
+            static const double SHARE[MODE_COUNT] = { 0, 0.25, 0.14, 0.12, 0.10, 0.10, 0.06, 0.06 };
+            bool hasCube = std::count(modes.begin(), modes.end(), (int)CUBE) > 0;
+            if (st.mode != CUBE && hasCube && R.chance(D.d <= 5 ? 1.0 : 0.6)) next.mode = CUBE;
+            else {
+                std::vector<std::pair<int, double>> mw;
+                for (int m : modes) if (m != st.mode && m != CUBE) mw.push_back({ m, SHARE[m] });
+                next.mode = mw.empty() ? (hasCube ? (int)CUBE : modes[0]) : R.weighted(mw);
+            }
+            double perChange = 1.0 / std::max(0.5, P.changesPerMin);
+            next.speed = st.speed;
+            if (cfg.speedChange > 0 && R.chance(std::min(1.0, P.speedPerMin * perChange))) next.speed = R.pick(allowedSpeeds);
+            next.mini = st.mini;
+            if (cfg.mini > 0 && R.chance(std::min(0.9, P.miniPerMin * perChange * 0.6))) next.mini = !st.mini;
+            if (P.miniPerMin == 0) next.mini = false;
+            next.flip = !groundMode(next.mode) && D.d >= 5 && R.chance(cfg.flip);
+            next.mirror = cfg.mirror > 0 && R.chance(cfg.mirror);
+        }
+        if (!std::count(allowedSpeeds.begin(), allowedSpeeds.end(), next.speed)) next.speed = R.pick(allowedSpeeds);
+        return next;
+    }
+    double cubeFlipChance() const {
+        if (!cfg.mainPacing) return 0.25;
+        return std::min(0.25, profile().cubeFlipsPerMin / 60.0);   // ~1 pattern per second in a cube part
+    }
+
     void run() {
         for (int m = 0; m < MODE_COUNT; m++) if (cfg.modes[m].on) allowedModes.push_back(m);
         if (allowedModes.empty()) allowedModes.push_back(CUBE);
@@ -1385,10 +1605,13 @@ struct Gen {
         if (allowedSpeeds.empty()) allowedSpeeds.push_back(1);
         buildGrid();
         auto pickSpeed = [&]() { return R.pick(allowedSpeeds); };
-        int mode0 = cfg.startMode >= 0 && cfg.startMode < MODE_COUNT && std::count(allowedModes.begin(), allowedModes.end(), cfg.startMode) ? cfg.startMode : R.pick(allowedModes);
+        int mode0;
+        if (cfg.startMode >= 0 && cfg.startMode < MODE_COUNT && std::count(allowedModes.begin(), allowedModes.end(), cfg.startMode)) mode0 = cfg.startMode;
+        else if (cfg.mainPacing && std::count(allowedModes.begin(), allowedModes.end(), (int)CUBE)) mode0 = CUBE;   // every main level starts as a cube
+        else mode0 = R.pick(cfg.mainPacing ? pacedModes() : allowedModes);
         spec0.mode = mode0;
         spec0.speed = std::count(allowedSpeeds.begin(), allowedSpeeds.end(), cfg.startSpeed) ? cfg.startSpeed : pickSpeed();
-        spec0.mini = R.chance(cfg.mini);
+        spec0.mini = cfg.mainPacing ? false : R.chance(cfg.mini);
         spec0.flip = !groundMode(mode0) && R.chance(cfg.flip);
         spec0.mirror = false;
         st = newState(spec0);
@@ -1396,9 +1619,8 @@ struct Gen {
         C = 6;
         double totalTicks = std::max(10, cfg.length) * (double)TPS;
         int guard = 0;
-        static const double PACE[MODE_COUNT] = { 1, 0.8, 0.55, 0.55, 0.45, 0.75, 0.35, 0.65 };
         while (guard++ < 200) {
-            double dur = std::max(2.5, R.range(std::max(2.0, cfg.secMin), std::max(cfg.secMin + 0.1, cfg.secMax)) * (D.classic ? PACE[st.mode] : 1));
+            double dur = sectionSeconds(st.mode);
             double endTick = std::min(tick + dur * TPS, std::max(tick + 2.0 * TPS, totalTicks));
             Section sec{ st.mode, st.speed, st.mini, st.gs < 0, st.mirror, st.x, 0, tick, 0 };
             if (st.mode == CUBE || st.mode == ROBOT) groundSection(endTick);
@@ -1409,15 +1631,10 @@ struct Gen {
             else corridorSection(endTick);
             sec.x1 = st.x; sec.t1 = tick; sections.push_back(sec);
             if (tick >= totalTicks - TPS) break;
-            std::vector<std::pair<int, double>> mw;
-            for (int m : allowedModes) if (m != st.mode) mw.push_back({ m, cfg.modes[m].w > 0 ? cfg.modes[m].w : 1 });
-            Spec next;
-            next.mode = allowedModes.size() > 1 ? R.weighted(mw) : allowedModes[0];
-            next.speed = R.chance(cfg.speedChange) ? pickSpeed() : st.speed;
-            next.mini = R.chance(cfg.mini);
-            next.flip = !groundMode(next.mode) && R.chance(cfg.flip);
-            next.mirror = R.chance(cfg.mirror);
-            if (!std::count(allowedSpeeds.begin(), allowedSpeeds.end(), next.speed)) next.speed = pickSpeed();
+            Spec next = nextSpec();
+#ifdef GDGEN_DEBUG
+            std::fprintf(stderr, "sec mode=%d gs=%d x=%.0f tick=%d C=%d -> next mode=%d speed=%d mini=%d\n", st.mode, st.gs, st.x, tick, C, next.mode, next.speed, next.mini);
+#endif
             double tx = transition(next);
             if (cfg.colorTriggers && !isNil(tx)) {
                 Pal pal = palette(R, cfg.theme);
@@ -1506,6 +1723,7 @@ struct Gen {
             if (o.fx) out += ",4,1";
             if (o.fy) out += ",5,1";
             if (o.rot) out += ",6," + std::to_string(o.rot);
+            if (o.sc != 1) out += ",32," + fmt(o.sc);
             if (o.id == COLOR) out += ",7," + std::to_string(o.rgb[0]) + ",8," + std::to_string(o.rgb[1]) + ",9," + std::to_string(o.rgb[2]) + ",10,0.5,23," + std::to_string(o.trigCh) + ",35,1";
             out += ";";
         }
@@ -1527,6 +1745,15 @@ Result generate(Config cfg) {
     while (!ok && repairs < 60 && killer >= 0) { g.W.remove(g.W.at(killer)); repairs++; ok = g.replay(killer); }
     g.decorate();
     ok = g.replay(killer);
+    {
+        State s = newState(g.spec0); std::vector<Obj*> q;
+        for (size_t t = 0; t < g.held.size() && !s.dead; t++) {
+            res.modeSeconds[s.mode] += 1.0 / TPS;
+            if (g.held[t] && (t == 0 || !g.held[t - 1])) res.modeClicks[s.mode] += 1;
+            if (cfg.debugDump && t % 3 == 0) res.debugPath.push_back({ s.x, s.y, s.mode, s.mini, g.held[t] != 0 });
+            step(s, g.held[t], g.W, 0, q);
+        }
+    }
     res.verified = ok; res.repairs = repairs;
     res.seconds = g.held.size() / (double)TPS;
     for (auto& o : g.W.objs) if (!o.gone) res.objects++;
@@ -1534,6 +1761,11 @@ Result generate(Config cfg) {
     res.startMode = g.spec0.mode; res.startSpeed = g.spec0.speed;
     res.sections = g.sections;
     res.seed = g.cfg.seed;
+    if (cfg.debugDump) for (auto& o : g.W.objs) if (!o.gone) {
+        const char* cats = "SHOPTTD"; // solid hazard orb pad portal trigger deco
+        res.debugObjects.push_back({ o.vid ? o.vid : o.id, cats[o.cat], o.hb.x0, o.hb.y0, o.hb.x1, o.hb.y1, o.r, o.x, o.y });
+    }
+    for (auto& [k, v] : g.use) res.patternUse.push_back({ k, v });
     res.levelString = g.levelString();
     return res;
 }

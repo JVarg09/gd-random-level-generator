@@ -84,6 +84,8 @@ gdgen::Config configFromSettings(std::string const& seed) {
     c.difficulty = (int)intSetting("difficulty");
     c.density = floatSetting("density");
     c.margin = boolSetting("forgiveness-auto") ? -1 : (double)intSetting("forgiveness");
+    c.mainPacing = boolSetting("main-level-pacing");
+    c.mainLevelUnits = boolSetting("main-level-jumps");
 
     const char* modeKeys[] = { "mode-cube", "mode-ship", "mode-ball", "mode-ufo", "mode-wave", "mode-robot", "mode-spider", "mode-swing" };
     for (int m = 0; m < gdgen::MODE_COUNT; m++) c.modes[m].on = boolSetting(modeKeys[m]);

@@ -2,6 +2,7 @@
 // C++ port of the "GD Level Generator" web tool. No Geode / cocos dependencies, so it can be unit tested on its own.
 #pragma once
 #include <array>
+#include <map>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -37,6 +38,9 @@ struct Config {
     bool solidFill = false;       // corridor walls: solid instead of outlined
     bool classic = true;          // gameplay style: classic (main-level like) or modern (tunnels)
     bool slopes = true;           // wave between 45-degree slope walls
+    bool mainPacing = true;       // section lengths, gamemodes, speed / mini / gravity changes follow the main levels for the chosen difficulty
+    bool mainLevelUnits = true;   // build cube parts from jumps taken from the main levels
+    bool debugDump = false;
     bool plainBlocks = false;
     bool decoration = true;
     int theme = 0;                // 0 vivid, 1 neon, 2 pastel, 3 dark, 4 mono, 5 classic blue
@@ -61,6 +65,12 @@ struct Result {
     int startMode = 0, startSpeed = 1;
     std::vector<Section> sections;
     std::string seed;
+    std::vector<std::pair<std::string, int>> patternUse;
+    std::array<double, MODE_COUNT> modeSeconds{}, modeClicks{}; // debug: time and clicks per gamemode
+    struct DebugObj { int id; char cat; double x0, y0, x1, y1, r, x, y; };
+    struct DebugPt { double x, y; int mode; bool mini, held; };
+    std::vector<DebugObj> debugObjects;   // filled when Config::debugDump is set
+    std::vector<DebugPt> debugPath; // debug: how often each pattern type was used
 };
 
 Result generate(Config cfg);
