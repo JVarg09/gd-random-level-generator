@@ -8,7 +8,7 @@
   },
   "id": "jayden.random-level-generator",
   "name": "Random Level Generator",
-  "version": "v1.2.0",
+  "version": "v2.1.0",
   "developer": "Jayden",
   "description": "Generate random, bot-verified levels right inside GD and play them instantly.",
   "resources": {
@@ -20,16 +20,6 @@
     "t-basics": {
       "type": "title",
       "name": "Basics"
-    },
-    "style": {
-      "type": "string",
-      "name": "Gameplay style",
-      "default": "Classic",
-      "one-of": [
-        "Classic",
-        "Modern"
-      ],
-      "description": "<cy>Classic</c> plays like the main levels (pillars, pads, open ship parts). <cy>Modern</c> uses tunnels and big terrain."
     },
     "length": {
       "type": "int",
@@ -56,25 +46,13 @@
         "arrows": true,
         "big-arrows": false
       },
-      "description": "1 = Easy, 5 = Hard, 8 = Insane, 10 = Demon-ish. Controls timing windows, spike counts and gaps."
-    },
-    "density": {
-      "type": "float",
-      "name": "Hazard density",
-      "default": 1.0,
-      "min": 0.2,
-      "max": 1.5,
-      "control": {
-        "slider": true,
-        "slider-step": 0.05,
-        "arrows": false
-      }
+      "description": "Which main levels the gameplay is taken from: 1-2 Stereo Madness to Polargeist, 3-5 Dry Out to Time Machine, 6-8 Cycles to Fingerdash, 9-10 Clubstep, Theory of Everything 2 and Deadlocked."
     },
     "forgiveness-auto": {
       "type": "bool",
       "name": "Automatic forgiveness",
       "default": true,
-      "description": "Empty space kept around every hazard on the bot's route, scaled by difficulty."
+      "description": "Use the default safety margin. Every phrase comes from a real winning run, so the margin can be small."
     },
     "forgiveness": {
       "type": "int",
@@ -88,7 +66,7 @@
         "arrows": true,
         "big-arrows": false
       },
-      "description": "30 units = 1 block. The generator never goes below 3.5 because its physics are an approximation of GD's.",
+      "description": "Extra space the bot keeps around hazards when checking that a level is beatable. 30 units = 1 block.",
       "enable-if": "!forgiveness-auto"
     },
     "t-pacing": {
@@ -99,13 +77,35 @@
       "type": "bool",
       "name": "Pace like the main levels",
       "default": true,
-      "description": "Section lengths, which gamemodes appear, and how often speed, size and gravity change all follow the official levels for the chosen difficulty (1 = Stereo Madness, 10 = Deadlocked). Turn off to use the section lengths below."
+      "description": "Section lengths, which gamemodes appear, and how often speed and size change all follow the official levels for the chosen difficulty (1 = Stereo Madness, 10 = Deadlocked). Turn off to use the section lengths below."
     },
-    "main-level-jumps": {
-      "type": "bool",
-      "name": "Use main-level jumps",
-      "default": true,
-      "description": "Build cube parts out of jumps taken from the official levels, recorded with study mode."
+    "section-min": {
+      "type": "int",
+      "name": "Shortest section (s)",
+      "default": 5,
+      "min": 3,
+      "max": 30,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": true,
+        "big-arrows": false
+      },
+      "enable-if": "!main-level-pacing"
+    },
+    "section-max": {
+      "type": "int",
+      "name": "Longest section (s)",
+      "default": 12,
+      "min": 4,
+      "max": 40,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": true,
+        "big-arrows": false
+      },
+      "enable-if": "!main-level-pacing"
     },
     "t-modes": {
       "type": "title",
@@ -139,17 +139,20 @@
     "mode-robot": {
       "type": "bool",
       "name": "Robot",
-      "default": true
+      "default": true,
+      "description": "Very few clean phrases exist for this gamemode in the main levels, so it appears rarely."
     },
     "mode-spider": {
       "type": "bool",
       "name": "Spider",
-      "default": true
+      "default": true,
+      "description": "Very few clean phrases exist for this gamemode in the main levels, so it appears rarely."
     },
     "mode-swing": {
       "type": "bool",
       "name": "Swing",
-      "default": true
+      "default": false,
+      "description": "Very few clean phrases exist for this gamemode in the main levels, so it appears rarely."
     },
     "start-mode": {
       "type": "string",
@@ -196,18 +199,6 @@
       "name": "4x speed",
       "default": false
     },
-    "start-speed": {
-      "type": "string",
-      "name": "Starting speed",
-      "default": "1x",
-      "one-of": [
-        "0.5x",
-        "1x",
-        "2x",
-        "3x",
-        "4x"
-      ]
-    },
     "speed-change": {
       "type": "float",
       "name": "Speed change per section",
@@ -218,35 +209,8 @@
         "slider": true,
         "slider-step": 0.05,
         "arrows": false
-      }
-    },
-    "section-min": {
-      "type": "int",
-      "name": "Shortest section (s)",
-      "default": 5,
-      "min": 3,
-      "max": 30,
-      "control": {
-        "slider": true,
-        "slider-step": 1,
-        "arrows": true,
-        "big-arrows": false
       },
-      "enable-if": "!main-level-pacing"
-    },
-    "section-max": {
-      "type": "int",
-      "name": "Longest section (s)",
-      "default": 12,
-      "min": 4,
-      "max": 40,
-      "control": {
-        "slider": true,
-        "slider-step": 1,
-        "arrows": true,
-        "big-arrows": false
-      },
-      "enable-if": "!main-level-pacing"
+      "description": "Set to 0 to never change speed. Otherwise speed portals appear as often as in the main levels of that difficulty (from difficulty 7)."
     },
     "mini-chance": {
       "type": "float",
@@ -258,7 +222,8 @@
         "slider": true,
         "slider-step": 0.05,
         "arrows": false
-      }
+      },
+      "description": "Set to 0 to never use mini portals. Otherwise mini parts appear as often as in the main levels (from difficulty 7)."
     },
     "flip-chance": {
       "type": "float",
@@ -270,53 +235,13 @@
         "slider": true,
         "slider-step": 0.05,
         "arrows": false
-      }
-    },
-    "mirror-chance": {
-      "type": "float",
-      "name": "Mirror portal chance",
-      "default": 0,
-      "min": 0,
-      "max": 1,
-      "control": {
-        "slider": true,
-        "slider-step": 0.05,
-        "arrows": false
-      }
+      },
+      "description": "Chance that a flying part starts upside down (difficulty 5 and up)."
     },
     "t-obstacles": {
       "type": "title",
-      "name": "Obstacles"
-    },
-    "spikes": {
-      "type": "bool",
-      "name": "Spikes",
-      "default": true
-    },
-    "towers": {
-      "type": "bool",
-      "name": "Spike towers (difficulty 4+)",
-      "default": true
-    },
-    "platforms": {
-      "type": "bool",
-      "name": "Steps and drops",
-      "default": true
-    },
-    "pits": {
-      "type": "bool",
-      "name": "Pits",
-      "default": true
-    },
-    "ceiling-spikes": {
-      "type": "bool",
-      "name": "Ceiling spikes",
-      "default": true
-    },
-    "gravity": {
-      "type": "bool",
-      "name": "Gravity portals / upside-down parts",
-      "default": true
+      "name": "Obstacles",
+      "description": "Turning one off skips the main-level phrases that use it."
     },
     "saws": {
       "type": "bool",
@@ -325,40 +250,62 @@
     },
     "slopes": {
       "type": "bool",
-      "name": "Wave slope corridors",
+      "name": "Slopes",
       "default": true
     },
-    "orb-yellow": {
+    "orbs": {
       "type": "bool",
-      "name": "Yellow orbs",
+      "name": "Orbs",
       "default": true
     },
-    "orb-pink": {
+    "pads": {
       "type": "bool",
-      "name": "Pink orbs",
+      "name": "Pads",
       "default": true
     },
-    "orb-red": {
+    "gravity": {
       "type": "bool",
-      "name": "Red orbs",
-      "default": false
+      "name": "Gravity changes",
+      "default": true,
+      "description": "Gravity portals, blue orbs and pads inside phrases, and upside-down flying parts."
     },
-    "pad-yellow": {
+    "t-look": {
+      "type": "title",
+      "name": "Look"
+    },
+    "theme": {
+      "type": "string",
+      "name": "Colour theme",
+      "default": "Vivid",
+      "one-of": [
+        "Vivid",
+        "Neon",
+        "Pastel",
+        "Dark",
+        "Mono",
+        "Classic blue"
+      ]
+    },
+    "color-triggers": {
       "type": "bool",
-      "name": "Yellow pads",
+      "name": "New colours every section",
       "default": true
     },
-    "pad-pink": {
-      "type": "bool",
-      "name": "Pink pads",
-      "default": true
+    "block-style": {
+      "type": "string",
+      "name": "Block style",
+      "default": "Classic",
+      "one-of": [
+        "Classic",
+        "Plain"
+      ]
     },
-    "max-height": {
+    "background": {
       "type": "int",
-      "name": "Highest platform (blocks)",
-      "default": 4,
-      "min": 0,
-      "max": 6,
+      "name": "Background ID",
+      "default": 1,
+      "min": 1,
+      "max": 59,
       "control": {
         "slider": true,
         "slider-step": 1,
@@ -366,48 +313,17 @@
         "big-arrows": false
       }
     },
-    "t-rhythm": {
-      "type": "title",
-      "name": "Rhythm"
-    },
-    "sync": {
-      "type": "bool",
-      "name": "Sync gameplay to the music",
-      "default": true,
-      "description": "With an official song, jumps follow that song's measured beats. For a custom song, set its BPM and offset below."
-    },
-    "inputs-per-beat": {
-      "type": "string",
-      "name": "Inputs per beat",
-      "default": "2",
-      "one-of": [
-        "1",
-        "2",
-        "4"
-      ]
-    },
-    "bpm": {
-      "type": "float",
-      "name": "Custom song BPM",
-      "default": 130,
-      "min": 40,
-      "max": 300,
+    "ground": {
+      "type": "int",
+      "name": "Ground ID",
+      "default": 1,
+      "min": 1,
+      "max": 22,
       "control": {
         "slider": true,
         "slider-step": 1,
-        "arrows": false
-      }
-    },
-    "offset": {
-      "type": "float",
-      "name": "Custom song offset (s)",
-      "default": 0,
-      "min": 0,
-      "max": 10,
-      "control": {
-        "slider": true,
-        "slider-step": 0.01,
-        "arrows": false
+        "arrows": true,
+        "big-arrows": false
       }
     },
     "t-song": {
@@ -456,78 +372,6 @@
         "big-arrows": false
       }
     },
-    "t-look": {
-      "type": "title",
-      "name": "Look"
-    },
-    "theme": {
-      "type": "string",
-      "name": "Colour theme",
-      "default": "Vivid",
-      "one-of": [
-        "Vivid",
-        "Neon",
-        "Pastel",
-        "Dark",
-        "Mono",
-        "Classic blue"
-      ]
-    },
-    "color-triggers": {
-      "type": "bool",
-      "name": "New colours every section",
-      "default": true
-    },
-    "block-style": {
-      "type": "string",
-      "name": "Block style",
-      "default": "Classic",
-      "one-of": [
-        "Classic",
-        "Plain"
-      ]
-    },
-    "decoration": {
-      "type": "bool",
-      "name": "Decoration",
-      "default": true,
-      "description": "Ground decoration and chains above hanging hazards."
-    },
-    "corridor-walls": {
-      "type": "string",
-      "name": "Corridor walls",
-      "default": "Outlined",
-      "one-of": [
-        "Outlined",
-        "Solid"
-      ]
-    },
-    "background": {
-      "type": "int",
-      "name": "Background ID",
-      "default": 1,
-      "min": 1,
-      "max": 59,
-      "control": {
-        "slider": true,
-        "slider-step": 1,
-        "arrows": true,
-        "big-arrows": false
-      }
-    },
-    "ground": {
-      "type": "int",
-      "name": "Ground ID",
-      "default": 1,
-      "min": 1,
-      "max": 22,
-      "control": {
-        "slider": true,
-        "slider-step": 1,
-        "arrows": true,
-        "big-arrows": false
-      }
-    },
     "t-saving": {
       "type": "title",
       "name": "Saving"
@@ -552,6 +396,42 @@
       "name": "Record levels for study",
       "default": false,
       "description": "Saves every level you play (all objects) and every attempt (your position each physics tick, clicks, deaths) to the study folder. Open it from the generator window with <cy>Study files</c>."
+    },
+    "snapshots": {
+      "type": "bool",
+      "name": "Take level snapshots",
+      "default": true,
+      "enable-if": "study-mode",
+      "description": "While recording, saves a picture of the screen every few blocks of progress (into the level's <cg>snapshots</c> folder), so the real look of the level can be studied. Shots continue where the last session stopped, so you can cover a level over several runs (practice mode is fine)."
+    },
+    "snapshot-every": {
+      "type": "int",
+      "name": "Snapshot spacing (units)",
+      "default": 450,
+      "min": 100,
+      "max": 2000,
+      "enable-if": "study-mode",
+      "description": "Distance the player travels between snapshots. A block is 30 units; the screen is about 570 units wide.",
+      "control": {
+        "slider": false
+      }
+    },
+    "snapshot-width": {
+      "type": "int",
+      "name": "Snapshot width (pixels)",
+      "default": 1280,
+      "min": 320,
+      "max": 3840,
+      "enable-if": "study-mode",
+      "control": {
+        "slider": false
+      }
+    },
+    "atlas-hitboxes": {
+      "type": "bool",
+      "name": "Hitboxes in object atlas",
+      "default": true,
+      "description": "Outline each object's hitbox on the atlas pictures (green solid, red hazard, yellow other)."
     }
   }
 }

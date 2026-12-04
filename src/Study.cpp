@@ -15,6 +15,7 @@
 #include <fstream>
 
 #include "Study.hpp"
+#include "RandomLevel.hpp"
 
 using namespace geode::prelude;
 
@@ -102,6 +103,7 @@ void start(PlayLayer* pl) {
     R.stop();
     auto level = pl->m_level;
     std::string name = level ? std::string(level->m_levelName) : "level";
+    if (level && rlg::isRandomLevel(level)) name += "_" + rlg::seedOf(level); // one folder per generated seed
     int id = level ? (int)level->m_levelID : 0;
     R.dir = folder() / fmt::format("{}_{}", sanitize(name), id);
     std::error_code ec;
@@ -162,6 +164,8 @@ bool recording(GJBaseGameLayer* gl) {
     return R.active && gl && gl == PlayLayer::get();
 }
 } // namespace
+
+std::filesystem::path currentDir() { return R.active ? R.dir : std::filesystem::path(); }
 
 } // namespace study
 

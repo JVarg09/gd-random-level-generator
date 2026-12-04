@@ -1,0 +1,354 @@
+// Study tools that produce pictures:
+//  - object atlas: every object ID from the editor toolbox, rendered with the game's own sprites on labelled sheets
+//  - level snapshots: screenshots of the level while you play it, with the numbers needed to map pixels to level units
+#include "Study.hpp"
+
+#include <Geode/Geode.hpp>
+#include <Geode/binding/GameObject.hpp>
+#include <Geode/binding/ObjectToolbox.hpp>
+#include <Geode/binding/PlayerObject.hpp>
+#include <Geode/binding/UILayer.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+
+#include <fstream>
+#include <set>
+#include <thread>
+
+using namespace geode::prelude;
+
+namespace study {
+namespace {
+
+// Renders `node` (laid out in a wPts x hPts point area) into an image of pxW x pxH pixels. Caller releases the image.
+CCImage* renderNode(CCNode* node, float wPts, float hPts, int pxW, int pxH, ccColor4F clear) {
+    float csf = CCDirector::get()->getContentScaleFactor();
+    auto rt = CCRenderTexture::create((int)std::ceil(pxW / csf), (int)std::ceil(pxH / csf), kCCTexture2DPixelFormat_RGBA8888);
+    if (!rt) return nullptr;
+    rt->beginWithClear(clear.r, clear.g, clear.b, clear.a);
+    // map the point area onto the whole texture, whatever its pixel size
+    kmGLMatrixMode(KM_GL_PROJECTION);
+    kmGLLoadIdentity();
+    kmMat4 ortho;
+    kmMat4OrthographicProjection(&ortho, 0, wPts, 0, hPts, -1024, 1024);
+    kmGLMultMatrix(&ortho);
+    kmGLMatrixMode(KM_GL_MODELVIEW);
+    kmGLLoadIdentity();
+    node->visit();
+    rt->end();
+    return rt->newCCImage(true);
+}
+
+void saveInBackground(CCImage* img, std::filesystem::path file) {
+    if (!img) return;
+    std::thread([img, file] {
+        img->saveToFile(file.string().c_str(), true);
+        img->release();
+    }).detach();
+}
+
+// ---------------------------------------------------------------- object atlas
+
+constexpr int COLS = 10, ROWS = 10, PER_SHEET = COLS * ROWS;
+constexpr float CELL = 64.f;        // points per cell (a block is 30 points)
+constexpr int PX_PER_POINT = 2;      // output resolution: a block is 60 px wide
+
+ccColor4F rgba(int r, int g, int b, float a = 1.f) { return { r / 255.f, g / 255.f, b / 255.f, a }; }
+
+ccColor4F hitboxColor(int type) {
+    switch (type) {
+        case 0: return rgba(0, 255, 90);                      // solid
+        case 25: return rgba(0, 255, 90);                     // slope
+        case 2: case 47: return rgba(255, 40, 40);            // hazard
+        case 7: return rgba(0, 0, 0, 0);                      // decoration: no hitbox
+        default: return rgba(255, 230, 0);                    // portals, orbs, pads, triggers...
+    }
+}
+
+void outlineRect(CCDrawNode* d, CCPoint c, float w, float h, ccColor4F col) {
+    CCPoint v[4] = { { c.x - w / 2, c.y - h / 2 }, { c.x + w / 2, c.y - h / 2 }, { c.x + w / 2, c.y + h / 2 }, { c.x - w / 2, c.y + h / 2 } };
+    d->drawPolygon(v, 4, rgba(0, 0, 0, 0), 0.35f, col);
+}
+
+void outlineCircle(CCDrawNode* d, CCPoint c, float r, ccColor4F col) {
+    CCPoint v[32];
+    for (int i = 0; i < 32; i++) v[i] = ccp(c.x + r * std::cos(i * 6.2831853f / 32), c.y + r * std::sin(i * 6.2831853f / 32));
+    d->drawPolygon(v, 32, rgba(0, 0, 0, 0), 0.35f, col);
+}
+
+class AtlasJob : public CCObject {
+public:
+    std::vector<std::pair<int, std::string>> keys;
+    std::set<int> skip;
+    std::filesystem::path dir;
+    std::ofstream csv;
+    size_t next = 0;
+    int sheet = 0, done = 0;
+    bool hitboxes = true;
+    Notification* note = nullptr;
+
+    static void start() {
+        auto job = new AtlasJob();
+        if (!job->init()) { delete job; return; }
+        CCScheduler::get()->scheduleSelector(schedule_selector(AtlasJob::step), job, 0.f, false);
+        // the scheduler retains the job; drop our reference
+        job->release();
+    }
+
+    bool init() {
+        dir = folder() / "atlas";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+
+        // an object that crashed the game during the previous run is skipped from now on
+        {
+            std::ifstream cur(dir / "_current.txt");
+            int bad = 0;
+            if (cur >> bad) {
+                std::ofstream(dir / "_skip.txt", std::ios::app) << bad << "\n";
+                log::warn("Object atlas: object {} crashed last time, skipping it", bad);
+            }
+            std::ifstream sk(dir / "_skip.txt");
+            int id;
+            while (sk >> id) skip.insert(id);
+        }
+
+        auto tb = ObjectToolbox::sharedState();
+        if (!tb) return false;
+        for (auto const& [id, frame] : tb->m_allKeys) keys.emplace_back(id, frame);
+        std::sort(keys.begin(), keys.end());
+        hitboxes = Mod::get()->getSettingValue<bool>("atlas-hitboxes");
+
+        csv.open(dir / "atlas.csv", std::ios::binary | std::ios::trunc);
+        csv << "id,frame,type,sheet,cell,col,row,render_scale,size_w,size_h,hitbox_w,hitbox_h,hitbox_dx,hitbox_dy,radius,color_sprite,status\n";
+
+        note = Notification::create(fmt::format("Object atlas: 0 / {}", keys.size()), NotificationIcon::Loading, 0.f);
+        note->retain();
+        note->show();
+        return true;
+    }
+
+    void finish() {
+        CCScheduler::get()->unscheduleSelector(schedule_selector(AtlasJob::step), this);
+        csv.close();
+        std::error_code ec;
+        std::filesystem::remove(dir / "_current.txt", ec);
+        if (note) {
+            note->setString(fmt::format("Object atlas done: {} objects on {} sheets", done, sheet));
+            note->setIcon(NotificationIcon::Success);
+            note->setTime(4.f);
+            note->release();
+            note = nullptr;
+        }
+    }
+
+    void step(float) {
+        if (next >= keys.size()) { finish(); return; }
+
+        auto root = CCNode::create();
+        float W = COLS * CELL, H = ROWS * CELL + 14.f;
+        root->setContentSize({ W, H });
+
+        // GD's default editor background colour, which object art is drawn to be seen on
+        auto bg = CCLayerColor::create(ccc4(40, 125, 255, 255), W, H);
+        root->addChild(bg, -10);
+
+        auto grid = CCDrawNode::create();
+        root->addChild(grid, -5);
+        auto boxes = CCDrawNode::create();
+        root->addChild(boxes, 10);
+
+        int firstId = keys[next].first, lastId = firstId;
+        for (int cell = 0; cell < PER_SHEET && next < keys.size(); next++) {
+            auto [id, frame] = keys[next];
+            int col = cell % COLS, row = cell / COLS;
+            CCPoint c = { col * CELL + CELL / 2, H - 14.f - row * CELL - CELL / 2 - 4.f };
+            std::string status = "ok";
+            float scale = 1.f, sw = 0, sh = 0, hw = 0, hh = 0, hdx = 0, hdy = 0, rad = 0;
+            int type = -1;
+            bool colorSpr = false;
+
+            if (skip.contains(id)) {
+                status = "skipped";
+            } else {
+                { std::ofstream cur(dir / "_current.txt", std::ios::trunc); cur << id; }
+                auto obj = GameObject::createWithKey(id);
+                if (!obj) {
+                    status = "null";
+                } else {
+                    type = (int)obj->m_objectType;
+                    if (obj->m_colorSprite && !obj->m_colorSprite->getParent()) obj->addColorSpriteToSelf();
+                    colorSpr = obj->m_colorSprite != nullptr;
+                    if (obj->m_glowSprite && obj->m_glowSprite->getParent() == obj) obj->m_glowSprite->setVisible(false);
+
+                    // hitbox at scale 1, centred on the cell, before any display scaling
+                    obj->setPosition(c);
+                    auto const& r = obj->getObjectRect();
+                    hw = r.size.width; hh = r.size.height;
+                    hdx = r.getMidX() - c.x; hdy = r.getMidY() - c.y;
+                    rad = obj->m_objectRadius;
+
+                    auto cs = obj->getContentSize();
+                    sw = cs.width; sh = cs.height;
+                    if (obj->m_colorSprite) {
+                        auto cc = obj->m_colorSprite->getContentSize();
+                        sw = std::max(sw, cc.width); sh = std::max(sh, cc.height);
+                    }
+                    float fit = CELL - 14.f;
+                    float big = std::max({ sw, sh, hw, hh, rad * 2 });
+                    if (big > fit) scale = fit / big;
+                    obj->setScale(scale);
+                    root->addChild(obj, 0);
+
+                    if (hitboxes && type != 7) {
+                        auto col4 = hitboxColor(type);
+                        if (rad > 0) outlineCircle(boxes, { c.x + hdx * scale, c.y + hdy * scale }, rad * scale, rgba(255, 40, 40));
+                        else if (hw > 0 && hh > 0) outlineRect(boxes, { c.x + hdx * scale, c.y + hdy * scale }, hw * scale, hh * scale, col4);
+                    }
+                }
+            }
+
+            // label: id (and scale when shrunk), top-left of the cell
+            auto label = CCLabelBMFont::create(
+                scale < 0.999f ? fmt::format("{} x{:.2f}", id, scale).c_str() : fmt::format("{}", id).c_str(), "chatFont.fnt");
+            label->setAnchorPoint({ 0, 1 });
+            label->setScale(0.42f);
+            label->setPosition({ col * CELL + 2.f, H - 14.f - row * CELL - 1.f });
+            if (status != "ok") label->setColor({ 255, 120, 120 });
+            root->addChild(label, 20);
+
+            // cell border
+            CCPoint v[4] = { { col * CELL, H - 14.f - row * CELL }, { (col + 1) * CELL, H - 14.f - row * CELL },
+                             { (col + 1) * CELL, H - 14.f - (row + 1) * CELL }, { col * CELL, H - 14.f - (row + 1) * CELL } };
+            grid->drawPolygon(v, 4, rgba(0, 0, 0, 0), 0.25f, rgba(0, 40, 120));
+
+            csv << fmt::format("{},{},{},{},{},{},{},{:.3f},{:.1f},{:.1f},{:.2f},{:.2f},{:.2f},{:.2f},{:.2f},{},{}\n", id, frame, type,
+                sheet, cell, col, row, scale, sw, sh, hw, hh, hdx, hdy, rad, colorSpr ? 1 : 0, status);
+            lastId = id;
+            cell++;
+            done += status == "ok";
+        }
+
+        auto title = CCLabelBMFont::create(
+            fmt::format("sheet {}  ids {}-{}   green = solid  red = hazard  yellow = other hitbox", sheet, firstId, lastId).c_str(), "chatFont.fnt");
+        title->setAnchorPoint({ 0, 0.5f });
+        title->setScale(0.45f);
+        title->setPosition({ 3.f, H - 7.f });
+        root->addChild(title, 20);
+
+        auto img = renderNode(root, W, H, (int)(W * PX_PER_POINT), (int)(H * PX_PER_POINT), rgba(0, 0, 0));
+        if (img) {
+            img->saveToFile((dir / fmt::format("atlas_{:02}.png", sheet)).string().c_str(), true);
+            img->release();
+        }
+        csv.flush();
+        sheet++;
+        if (note) note->setString(fmt::format("Object atlas: {} / {}", next, keys.size()));
+    }
+};
+
+// ---------------------------------------------------------------- level snapshots
+
+bool snapshotsOn() {
+    return enabled() && Mod::get()->getSettingValue<bool>("snapshots");
+}
+
+} // namespace
+
+void buildAtlas() { AtlasJob::start(); }
+
+} // namespace study
+
+class $modify(SnapshotPlayLayer, PlayLayer) {
+    struct Fields {
+        std::filesystem::path dir;
+        std::ofstream csv;
+        float nextX = 0.f;
+        bool opened = false, failed = false;
+        int count = 0;
+    };
+
+    bool openSnapshots() {
+        auto f = m_fields.self();
+        if (f->opened) return !f->failed;
+        auto base = study::currentDir();
+        if (base.empty()) return false; // the study recorder has not started yet
+        f->opened = true;
+        f->dir = base / "snapshots";
+        std::error_code ec;
+        std::filesystem::create_directories(f->dir, ec);
+
+        // shots are kept between sessions so a level can be covered over several runs;
+        // when the level itself changed (e.g. regenerated with new settings) the old shots are thrown away
+        auto hash = std::to_string(std::hash<std::string>{}(m_level ? std::string(m_level->m_levelString) : std::string()));
+        std::string old;
+        { std::ifstream h(f->dir / "level_hash.txt"); std::getline(h, old); }
+        bool fresh = old != hash;
+        if (fresh) {
+            for (auto const& e : std::filesystem::directory_iterator(f->dir, ec)) std::filesystem::remove(e.path(), ec);
+            std::ofstream(f->dir / "level_hash.txt", std::ios::trunc) << hash << "\n";
+        } else {
+            // continue after the furthest shot already taken
+            std::ifstream in(f->dir / "snapshots.csv");
+            std::string line;
+            std::getline(in, line);
+            while (std::getline(in, line)) {
+                auto a = line.find(','), b = line.find(',', a + 1);
+                if (a == std::string::npos || b == std::string::npos) continue;
+                float x = std::strtof(line.c_str() + a + 1, nullptr);
+                f->nextX = std::max(f->nextX, x + (float)Mod::get()->getSettingValue<int64_t>("snapshot-every"));
+                f->count++;
+            }
+        }
+        f->csv.open(f->dir / "snapshots.csv", std::ios::binary | std::ios::app);
+        if (!f->csv) { f->failed = true; return false; }
+        if (fresh) {
+            // level (x, y) -> screen point: sx = a*x + c*y + tx, sy = b*x + d*y + ty  (the object layer's world transform)
+            // screen point -> pixel: px = sx * img_w / win_w, py (from the top) = img_h - sy * img_h / win_h
+            f->csv << "file,player_x,player_y,camera_x,camera_y,zoom,a,b,c,d,tx,ty,win_w,win_h,img_w,img_h,mode,mirror\n";
+        }
+        return true;
+    }
+
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+        if (!study::snapshotsOn() || !m_player1 || m_player1->m_isDead) return;
+        if (m_player1->m_position.x < m_fields->nextX) return;
+        if (!openSnapshots()) return;
+        if (typeinfo_cast<CCTransitionScene*>(CCDirector::get()->getRunningScene())) return;
+        this->takeSnapshot();
+    }
+
+    void takeSnapshot() {
+        auto f = m_fields.self();
+        auto scene = CCDirector::get()->getRunningScene();
+        if (!scene || !m_objectLayer) return;
+        auto win = CCDirector::get()->getWinSize();
+        int pxW = (int)std::clamp<int64_t>(Mod::get()->getSettingValue<int64_t>("snapshot-width"), 320, 3840);
+        int pxH = (int)std::round(pxW * win.height / win.width);
+
+        // hide the HUD (pause button, percentage, progress bar) so only the level is captured
+        std::vector<std::pair<CCNode*, bool>> hidden;
+        for (CCNode* n : { (CCNode*)m_uiLayer, (CCNode*)m_percentageLabel, (CCNode*)m_progressBar }) {
+            if (n) { hidden.emplace_back(n, n->isVisible()); n->setVisible(false); }
+        }
+        auto img = study::renderNode(scene, win.width, win.height, pxW, pxH, { 0, 0, 0, 1 });
+        for (auto& [n, v] : hidden) n->setVisible(v);
+        if (!img) return;
+
+        float px = m_player1->m_position.x;
+        auto name = fmt::format("snap_{:06}.jpg", (int)std::round(px));
+        study::saveInBackground(img, f->dir / name);
+
+        auto t = m_objectLayer->nodeToWorldTransform();
+        auto const& gs = m_gameState;
+        const char* mode = m_player1->m_isShip ? "ship" : m_player1->m_isBall ? "ball" : m_player1->m_isBird ? "ufo"
+            : m_player1->m_isDart ? "wave" : m_player1->m_isRobot ? "robot" : m_player1->m_isSpider ? "spider"
+            : m_player1->m_isSwing ? "swing" : "cube";
+        f->csv << fmt::format("{},{:.2f},{:.2f},{:.2f},{:.2f},{:.4f},{:.5f},{:.5f},{:.5f},{:.5f},{:.2f},{:.2f},{:.2f},{:.2f},{},{},{},{:.2f}\n", name, px,
+            m_player1->m_position.y, gs.m_cameraPosition.x, gs.m_cameraPosition.y, gs.m_cameraZoom, t.a, t.b, t.c, t.d, t.tx, t.ty,
+            win.width, win.height, pxW, pxH, mode, m_cameraFlip);
+        f->csv.flush();
+        f->count++;
+        f->nextX = px + (float)Mod::get()->getSettingValue<int64_t>("snapshot-every");
+    }
+};

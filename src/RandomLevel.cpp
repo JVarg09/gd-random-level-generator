@@ -79,13 +79,12 @@ gdgen::Config configFromSettings(std::string const& seed) {
     gdgen::Config c;
     c.seed = seed;
     c.name = strSetting("level-name");
-    c.classic = strSetting("style") != "Modern";
     c.length = (int)intSetting("length");
     c.difficulty = (int)intSetting("difficulty");
-    c.density = floatSetting("density");
     c.margin = boolSetting("forgiveness-auto") ? -1 : (double)intSetting("forgiveness");
     c.mainPacing = boolSetting("main-level-pacing");
-    c.mainLevelUnits = boolSetting("main-level-jumps");
+    c.secMin = (double)intSetting("section-min");
+    c.secMax = std::max(c.secMin + 1, (double)intSetting("section-max"));
 
     const char* modeKeys[] = { "mode-cube", "mode-ship", "mode-ball", "mode-ufo", "mode-wave", "mode-robot", "mode-spider", "mode-swing" };
     for (int m = 0; m < gdgen::MODE_COUNT; m++) c.modes[m].on = boolSetting(modeKeys[m]);
@@ -93,34 +92,17 @@ gdgen::Config configFromSettings(std::string const& seed) {
 
     const char* speedKeys[] = { "speed-05", "speed-1", "speed-2", "speed-3", "speed-4" };
     for (int s = 0; s < 5; s++) c.speeds[s] = boolSetting(speedKeys[s]);
-    c.startSpeed = indexOf(strSetting("start-speed"), { "0.5x", "1x", "2x", "3x", "4x" }, 1);
     c.speedChange = floatSetting("speed-change");
-    c.secMin = (double)intSetting("section-min");
-    c.secMax = std::max(c.secMin + 1, (double)intSetting("section-max"));
     c.mini = floatSetting("mini-chance");
     c.flip = floatSetting("flip-chance");
-    c.mirror = floatSetting("mirror-chance");
+    c.mirror = 0;
 
     auto& F = c.features;
-    F.spikes = boolSetting("spikes");
-    F.towers = boolSetting("towers");
-    F.platforms = boolSetting("platforms");
-    F.pits = boolSetting("pits");
-    F.ceilSpikes = boolSetting("ceiling-spikes");
-    F.gravity = boolSetting("gravity");
     F.saws = boolSetting("saws");
-    F.orbYellow = boolSetting("orb-yellow");
-    F.orbPink = boolSetting("orb-pink");
-    F.orbRed = boolSetting("orb-red");
-    F.padYellow = boolSetting("pad-yellow");
-    F.padPink = boolSetting("pad-pink");
+    F.orbYellow = F.orbPink = boolSetting("orbs");
+    F.padYellow = F.padPink = boolSetting("pads");
+    F.gravity = boolSetting("gravity");
     c.slopes = boolSetting("slopes");
-    c.maxHeight = (int)intSetting("max-height");
-
-    c.sync = boolSetting("sync");
-    c.sub = std::max(1, std::atoi(strSetting("inputs-per-beat").c_str()));
-    c.bpm = floatSetting("bpm");
-    c.offset = floatSetting("offset");
 
     auto customId = intSetting("custom-song-id");
     if (customId > 0) {
@@ -138,8 +120,6 @@ gdgen::Config configFromSettings(std::string const& seed) {
     c.theme = indexOf(strSetting("theme"), { "Vivid", "Neon", "Pastel", "Dark", "Mono", "Classic blue" }, 0);
     c.colorTriggers = boolSetting("color-triggers");
     c.plainBlocks = strSetting("block-style") == "Plain";
-    c.decoration = boolSetting("decoration");
-    c.solidFill = strSetting("corridor-walls") == "Solid";
     c.bgId = (int)intSetting("background");
     c.groundId = (int)intSetting("ground");
     return c;

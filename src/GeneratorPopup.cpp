@@ -20,7 +20,7 @@ GeneratorPopup* GeneratorPopup::create() {
 }
 
 bool GeneratorPopup::init() {
-    if (!Popup::init(340.f, 230.f)) return false;
+    if (!Popup::init(340.f, 250.f)) return false;
     this->setTitle("Random Level");
 
     // seed row
@@ -50,24 +50,24 @@ bool GeneratorPopup::init() {
     m_summary = CCLabelBMFont::create("", "chatFont.fnt");
     m_summary->setAlignment(kCCTextAlignmentCenter);
     m_summary->setScale(0.7f);
-    m_mainLayer->addChildAtPosition(m_summary, Anchor::Center, ccp(0, 5));
+    m_mainLayer->addChildAtPosition(m_summary, Anchor::Center, ccp(0, 12));
     this->refreshSummary();
 
     // buttons
     auto playSpr = ButtonSprite::create("Play", "goldFont.fnt", "GJ_button_01.png");
     auto playBtn = CCMenuItemExt::createSpriteExtra(playSpr, [this](auto) { this->onPlay(true); });
-    menu->addChildAtPosition(playBtn, Anchor::Bottom, ccp(-95, 35));
+    menu->addChildAtPosition(playBtn, Anchor::Bottom, ccp(-95, 58));
 
     auto openSpr = ButtonSprite::create("Open", "goldFont.fnt", "GJ_button_02.png");
     auto openBtn = CCMenuItemExt::createSpriteExtra(openSpr, [this](auto) { this->onPlay(false); });
-    menu->addChildAtPosition(openBtn, Anchor::Bottom, ccp(5, 35));
+    menu->addChildAtPosition(openBtn, Anchor::Bottom, ccp(5, 58));
 
     auto setSpr = ButtonSprite::create("Settings", "goldFont.fnt", "GJ_button_04.png");
     setSpr->setScale(0.8f);
     auto setBtn = CCMenuItemExt::createSpriteExtra(setSpr, [this](auto) {
         openSettingsPopup(Mod::get());
     });
-    menu->addChildAtPosition(setBtn, Anchor::Bottom, ccp(110, 35));
+    menu->addChildAtPosition(setBtn, Anchor::Bottom, ccp(110, 58));
 
     auto studySpr = ButtonSprite::create("Study files", "bigFont.fnt", "GJ_button_05.png");
     studySpr->setScale(0.45f);
@@ -77,7 +77,17 @@ bool GeneratorPopup::init() {
             FLAlertLayer::create("Study files", dir.string(), "OK")->show();
         }
     });
-    menu->addChildAtPosition(studyBtn, Anchor::TopRight, ccp(-45, -18));
+    menu->addChildAtPosition(studyBtn, Anchor::Bottom, ccp(-60, 20));
+
+    auto atlasSpr = ButtonSprite::create("Object atlas", "bigFont.fnt", "GJ_button_05.png");
+    atlasSpr->setScale(0.45f);
+    auto atlasBtn = CCMenuItemExt::createSpriteExtra(atlasSpr, [](auto) {
+        createQuickPopup("Object atlas",
+            "Render <cy>every object</c> in the game to labelled pictures in the study folder (<cg>study/atlas</c>)?\n"
+            "It takes a few seconds and the game may stutter.",
+            "Cancel", "Render", [](auto, bool render) { if (render) study::buildAtlas(); });
+    });
+    menu->addChildAtPosition(atlasBtn, Anchor::Bottom, ccp(60, 20));
 
     return true;
 }
@@ -96,8 +106,8 @@ void GeneratorPopup::refreshSummary() {
         if (!speeds.empty()) speeds += " ";
         speeds += gdgen::SPEED_NAMES[s];
     }
-    auto text = fmt::format("{} style, difficulty {}/10, {} seconds\nModes: {}\nSpeeds: {}\nChange these in Settings.",
-        cfg.classic ? "Classic" : "Modern", cfg.difficulty, cfg.length, modes.empty() ? "Cube" : modes, speeds.empty() ? "1x" : speeds);
+    auto text = fmt::format("Difficulty {}/10, {} seconds, {} pacing\nModes: {}\nSpeeds: {}\nChange these in Settings.",
+        cfg.difficulty, cfg.length, cfg.mainPacing ? "main-level" : "custom", modes.empty() ? "Cube" : modes, speeds.empty() ? "1x" : speeds);
     m_summary->setString(text.c_str());
     m_summary->limitLabelWidth(310.f, 0.7f, 0.3f);
 }
