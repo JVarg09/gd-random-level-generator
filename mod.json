@@ -1,0 +1,529 @@
+{
+  "geode": "6.1.0",
+  "gd": {
+    "win": "2.2091",
+    "android": "2.2091",
+    "mac": "2.2091",
+    "ios": "2.2091"
+  },
+  "id": "jayden.random-level-generator",
+  "name": "Random Level Generator",
+  "version": "v1.0.0",
+  "developer": "Jayden",
+  "description": "Generate random, bot-verified levels right inside GD and play them instantly.",
+  "resources": {
+    "sprites": [
+      "resources/*.png"
+    ]
+  },
+  "settings": {
+    "t-basics": {
+      "type": "title",
+      "name": "Basics"
+    },
+    "style": {
+      "type": "string",
+      "name": "Gameplay style",
+      "default": "Classic",
+      "one-of": [
+        "Classic",
+        "Modern"
+      ],
+      "description": "<cy>Classic</c> plays like the main levels (pillars, pads, open ship parts). <cy>Modern</c> uses tunnels and big terrain."
+    },
+    "length": {
+      "type": "int",
+      "name": "Length (seconds)",
+      "default": 60,
+      "min": 20,
+      "max": 240,
+      "control": {
+        "slider": true,
+        "slider-step": 5,
+        "arrows": true,
+        "big-arrows": false
+      }
+    },
+    "difficulty": {
+      "type": "int",
+      "name": "Difficulty",
+      "default": 5,
+      "min": 1,
+      "max": 10,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": true,
+        "big-arrows": false
+      },
+      "description": "1 = Easy, 5 = Hard, 8 = Insane, 10 = Demon-ish. Controls timing windows, spike counts and gaps."
+    },
+    "density": {
+      "type": "float",
+      "name": "Hazard density",
+      "default": 1.0,
+      "min": 0.2,
+      "max": 1.5,
+      "control": {
+        "slider": true,
+        "slider-step": 0.05,
+        "arrows": false
+      }
+    },
+    "forgiveness-auto": {
+      "type": "bool",
+      "name": "Automatic forgiveness",
+      "default": true,
+      "description": "Empty space kept around every hazard on the bot's route, scaled by difficulty."
+    },
+    "forgiveness": {
+      "type": "int",
+      "name": "Forgiveness (units)",
+      "default": 6,
+      "min": 0,
+      "max": 16,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": true,
+        "big-arrows": false
+      },
+      "description": "30 units = 1 block. The generator never goes below 3.5 because its physics are an approximation of GD's.",
+      "enable-if": "!forgiveness-auto"
+    },
+    "t-modes": {
+      "type": "title",
+      "name": "Gamemodes"
+    },
+    "mode-cube": {
+      "type": "bool",
+      "name": "Cube",
+      "default": true
+    },
+    "mode-ship": {
+      "type": "bool",
+      "name": "Ship",
+      "default": true
+    },
+    "mode-ball": {
+      "type": "bool",
+      "name": "Ball",
+      "default": true
+    },
+    "mode-ufo": {
+      "type": "bool",
+      "name": "UFO",
+      "default": true
+    },
+    "mode-wave": {
+      "type": "bool",
+      "name": "Wave",
+      "default": true
+    },
+    "mode-robot": {
+      "type": "bool",
+      "name": "Robot",
+      "default": true
+    },
+    "mode-spider": {
+      "type": "bool",
+      "name": "Spider",
+      "default": true
+    },
+    "mode-swing": {
+      "type": "bool",
+      "name": "Swing",
+      "default": true
+    },
+    "start-mode": {
+      "type": "string",
+      "name": "Start as",
+      "default": "Cube",
+      "one-of": [
+        "Random",
+        "Cube",
+        "Ship",
+        "Ball",
+        "UFO",
+        "Wave",
+        "Robot",
+        "Spider",
+        "Swing"
+      ]
+    },
+    "t-speed": {
+      "type": "title",
+      "name": "Speed & portals"
+    },
+    "speed-05": {
+      "type": "bool",
+      "name": "0.5x speed",
+      "default": false
+    },
+    "speed-1": {
+      "type": "bool",
+      "name": "1x speed",
+      "default": true
+    },
+    "speed-2": {
+      "type": "bool",
+      "name": "2x speed",
+      "default": true
+    },
+    "speed-3": {
+      "type": "bool",
+      "name": "3x speed",
+      "default": true
+    },
+    "speed-4": {
+      "type": "bool",
+      "name": "4x speed",
+      "default": false
+    },
+    "start-speed": {
+      "type": "string",
+      "name": "Starting speed",
+      "default": "1x",
+      "one-of": [
+        "0.5x",
+        "1x",
+        "2x",
+        "3x",
+        "4x"
+      ]
+    },
+    "speed-change": {
+      "type": "float",
+      "name": "Speed change per section",
+      "default": 0.5,
+      "min": 0,
+      "max": 1,
+      "control": {
+        "slider": true,
+        "slider-step": 0.05,
+        "arrows": false
+      }
+    },
+    "section-min": {
+      "type": "int",
+      "name": "Shortest section (s)",
+      "default": 5,
+      "min": 3,
+      "max": 30,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": true,
+        "big-arrows": false
+      }
+    },
+    "section-max": {
+      "type": "int",
+      "name": "Longest section (s)",
+      "default": 12,
+      "min": 4,
+      "max": 40,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": true,
+        "big-arrows": false
+      }
+    },
+    "mini-chance": {
+      "type": "float",
+      "name": "Mini portal chance",
+      "default": 0.15,
+      "min": 0,
+      "max": 1,
+      "control": {
+        "slider": true,
+        "slider-step": 0.05,
+        "arrows": false
+      }
+    },
+    "flip-chance": {
+      "type": "float",
+      "name": "Upside-down chance (flying modes)",
+      "default": 0.3,
+      "min": 0,
+      "max": 1,
+      "control": {
+        "slider": true,
+        "slider-step": 0.05,
+        "arrows": false
+      }
+    },
+    "mirror-chance": {
+      "type": "float",
+      "name": "Mirror portal chance",
+      "default": 0,
+      "min": 0,
+      "max": 1,
+      "control": {
+        "slider": true,
+        "slider-step": 0.05,
+        "arrows": false
+      }
+    },
+    "t-obstacles": {
+      "type": "title",
+      "name": "Obstacles"
+    },
+    "spikes": {
+      "type": "bool",
+      "name": "Spikes",
+      "default": true
+    },
+    "towers": {
+      "type": "bool",
+      "name": "Spike towers (difficulty 4+)",
+      "default": true
+    },
+    "platforms": {
+      "type": "bool",
+      "name": "Steps and drops",
+      "default": true
+    },
+    "pits": {
+      "type": "bool",
+      "name": "Pits",
+      "default": true
+    },
+    "ceiling-spikes": {
+      "type": "bool",
+      "name": "Ceiling spikes",
+      "default": true
+    },
+    "gravity": {
+      "type": "bool",
+      "name": "Gravity portals / upside-down parts",
+      "default": true
+    },
+    "saws": {
+      "type": "bool",
+      "name": "Saws",
+      "default": true
+    },
+    "slopes": {
+      "type": "bool",
+      "name": "Wave slope corridors",
+      "default": true
+    },
+    "orb-yellow": {
+      "type": "bool",
+      "name": "Yellow orbs",
+      "default": true
+    },
+    "orb-pink": {
+      "type": "bool",
+      "name": "Pink orbs",
+      "default": true
+    },
+    "orb-red": {
+      "type": "bool",
+      "name": "Red orbs",
+      "default": false
+    },
+    "pad-yellow": {
+      "type": "bool",
+      "name": "Yellow pads",
+      "default": true
+    },
+    "pad-pink": {
+      "type": "bool",
+      "name": "Pink pads",
+      "default": true
+    },
+    "max-height": {
+      "type": "int",
+      "name": "Highest platform (blocks)",
+      "default": 4,
+      "min": 0,
+      "max": 6,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": true,
+        "big-arrows": false
+      }
+    },
+    "t-rhythm": {
+      "type": "title",
+      "name": "Rhythm"
+    },
+    "sync": {
+      "type": "bool",
+      "name": "Sync gameplay to the music",
+      "default": true,
+      "description": "With an official song, jumps follow that song's measured beats. For a custom song, set its BPM and offset below."
+    },
+    "inputs-per-beat": {
+      "type": "string",
+      "name": "Inputs per beat",
+      "default": "2",
+      "one-of": [
+        "1",
+        "2",
+        "4"
+      ]
+    },
+    "bpm": {
+      "type": "float",
+      "name": "Custom song BPM",
+      "default": 130,
+      "min": 40,
+      "max": 300,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": false
+      }
+    },
+    "offset": {
+      "type": "float",
+      "name": "Custom song offset (s)",
+      "default": 0,
+      "min": 0,
+      "max": 10,
+      "control": {
+        "slider": true,
+        "slider-step": 0.01,
+        "arrows": false
+      }
+    },
+    "t-song": {
+      "type": "title",
+      "name": "Song"
+    },
+    "song": {
+      "type": "string",
+      "name": "Official song",
+      "default": "Random",
+      "one-of": [
+        "Random",
+        "Stereo Madness",
+        "Back on Track",
+        "Polargeist",
+        "Dry Out",
+        "Base After Base",
+        "Cant Let Go",
+        "Jumper",
+        "Time Machine",
+        "Cycles",
+        "xStep",
+        "Clutterfunk",
+        "Theory of Everything",
+        "Electroman Adventures",
+        "Clubstep",
+        "Electrodynamix",
+        "Hexagon Force",
+        "Blast Processing",
+        "Theory of Everything 2",
+        "Geometrical Dominator",
+        "Deadlocked",
+        "Fingerdash",
+        "Dash"
+      ]
+    },
+    "custom-song-id": {
+      "type": "int",
+      "name": "Custom song ID",
+      "default": 0,
+      "min": 0,
+      "description": "Newgrounds / music library song ID. 0 = use the official song above.",
+      "control": {
+        "slider": false,
+        "arrows": false,
+        "big-arrows": false
+      }
+    },
+    "t-look": {
+      "type": "title",
+      "name": "Look"
+    },
+    "theme": {
+      "type": "string",
+      "name": "Colour theme",
+      "default": "Vivid",
+      "one-of": [
+        "Vivid",
+        "Neon",
+        "Pastel",
+        "Dark",
+        "Mono",
+        "Classic blue"
+      ]
+    },
+    "color-triggers": {
+      "type": "bool",
+      "name": "New colours every section",
+      "default": true
+    },
+    "block-style": {
+      "type": "string",
+      "name": "Block style",
+      "default": "Classic",
+      "one-of": [
+        "Classic",
+        "Plain"
+      ]
+    },
+    "decoration": {
+      "type": "bool",
+      "name": "Decoration",
+      "default": true,
+      "description": "Ground decoration and chains above hanging hazards."
+    },
+    "corridor-walls": {
+      "type": "string",
+      "name": "Corridor walls",
+      "default": "Outlined",
+      "one-of": [
+        "Outlined",
+        "Solid"
+      ]
+    },
+    "background": {
+      "type": "int",
+      "name": "Background ID",
+      "default": 1,
+      "min": 1,
+      "max": 59,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": true,
+        "big-arrows": false
+      }
+    },
+    "ground": {
+      "type": "int",
+      "name": "Ground ID",
+      "default": 1,
+      "min": 1,
+      "max": 22,
+      "control": {
+        "slider": true,
+        "slider-step": 1,
+        "arrows": true,
+        "big-arrows": false
+      }
+    },
+    "t-saving": {
+      "type": "title",
+      "name": "Saving"
+    },
+    "level-name": {
+      "type": "string",
+      "name": "Level name",
+      "default": "Random Level"
+    },
+    "reuse-slot": {
+      "type": "bool",
+      "name": "Reuse one level slot",
+      "default": true,
+      "description": "Overwrite a single generated level in My Levels instead of adding a new one every time. Use <cg>Keep</c> on a level you like to save a copy."
+    }
+  }
+}
