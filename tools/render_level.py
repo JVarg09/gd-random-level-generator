@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""Draws a Geometry Dash level outside the game, with the game's own sprites.
+
+Inputs (all written by the mod's study tools):
+  sprites/   from "Export sprites": base_XX.png, detail_XX.png, sprites.csv
+  level.txt  from study mode: one save string per object, plus the level settings (colour channels)
+  hitboxes.csv (optional) for --hitboxes
+
+  python render_level.py --sprites study/sprites --level study/Blast_Processing_17 --out out/ [--x0 9000 --x1 12000]
+
+The level is cut into strips (--strip units wide). Each object is tinted with the colour its channels have at the
+object's x position (colour triggers are applied instantly, in x order). Move / alpha / toggle triggers are ignored,
+so objects are drawn where the level file places them.
+"""
+import argparse
+import bisect
+import colorsys
+import csv
+import math
+import os
+import sys
+
+import numpy as np
+from PIL import Image, ImageDraw
+
+# ------------------------------------------------------------------ sprites
+
+class Stamp:
+    __slots__ = ("id", "frame", "page", "x", "y", "w", "h", "ax", "ay", "scale", "has_detail", "detail_z",
+                 "base_color", "detail_color", "z_layer", "z_order", "editor_only")
+
+
+class Sprites:
+    def __init__(self, folder):
+        self.folder = folder
+        self.stamps = {}
+        self.pages = {}
+        with open(os.path.join(folder, "sprites.csv"), newline="") as f:
+            for r in csv.DictReader(f):
+                if r["status"] != "ok":
+                    continue
+                s = Stamp()
+                s.id = int(r["id"]); s.frame = r["frame"]; s.page = int(r["page"])
+                s.x, s.y, s.w, s.h = (int(r[k]) for k in ("x", "y", "w", "h"))
+                s.ax, s.ay, s.scale = float(r["ax"]), float(r["ay"]), float(r["scale"])
+                s.has_detail = r["has_detail"] == "1"; s.detail_z = int(r["detail_z"])
+                s.base_color, s.detail_color = int(r["base_color"]), int(r["detail_color"])
+                s.z_layer, s.z_order = int(r["z_layer"]), int(r["z_order"])
+                s.editor_only = s.frame.startswith("edit_")
+                self.stamps[s.id] = s
+        self.cache = {}
+
+    def page(self, layer, n):
+        key = (layer, n)
+        if key not in self.pages:
+            img = Image.open(os.path.join(self.folder, f"{layer}_{n:02}.png")).convert("RGBA")
+            self.pages[key] = img
+        return self.pages[key]
+
+    def crop(self, s, layer):
+        key = (s.id, layer)
+        if key not in self.cache:
+            self.cache[key] = self.page(layer, s.page).crop((s.x, s.y, s.x + s.w, s.y + s.h))
+        return self.cache[key]
+
+# ------------------------------------------------------------------ level file
+
+def parse_object(line):
+    p = line.rstrip("\n").split(",")
+    return {p[i]: p[i + 1] for i in range(0, len(p) - 1, 2)}
+
+
+def read_level(folder):
+    meta, objects = {}, []
+    with open(os.path.join(folder, "level.txt"), encoding="utf-8", errors="replace") as f:
+        in_objects = False
+        for line in f:
+            if not in_objects:
+                k, _, v = line.rstrip("\n").partition("=")
+                meta[k] = v
+                if k == "objects":
+                    in_objects = True
+                continue
+            if line.strip():
+                objects.append(parse_object(line))
+    return meta, objects
+
+
+def fnum(d, k, default=0.0):
+    try:
+        return float(d.get(k, default))
+    except ValueError:
+        return default
+
+# ------------------------------------------------------------------ colours
+
+DEFAULTS = {1000: (40, 125, 255), 1001: (0, 102, 255), 1002: (255, 255, 255), 1009: (0, 102, 255),
+            1010: (0, 0, 0), 1011: (255, 255, 255), 1005: (125, 255, 0), 1006: (0, 255, 255)}
+PLAYER = {1: (125, 255, 0), 2: (0, 255, 255)}
+LEGACY_TRIGGERS = {29: 1000, 30: 1001, 104: 1002, 105: 1004, 221: 1, 717: 2, 718: 3, 743: 4, 744: 1003, 900: 1009}
+
+
+class Channel:
+    __slots__ = ("rgb", "opacity", "blend", "copy", "hsv", "player")
+
+    def __init__(self, rgb=(255, 255, 255)):
+        self.rgb, self.opacity, self.blend, self.copy, self.hsv, self.player = rgb, 1.0, False, 0, None, 0
+
+    def clone(self):
+        c = Channel(self.rgb)
+        c.opacity, c.blend, c.copy, c.hsv, c.player = self.opacity, self.blend, self.copy, self.hsv, self.player
+        return c
+
+
+def parse_hsv(s):
+    if not s:
+        return None
+    p = s.split("a")
+    try:
+        h, sat, val = float(p[0]), float(p[1]), float(p[2])
+        sadd = len(p) > 3 and p[3] == "1"
+        vadd = len(p) > 4 and p[4] == "1"
+    except (ValueError, IndexError):
+        return None
+    return (h, sat, val, sadd, vadd)
+
+
+def apply_hsv(rgb, hsv):
+    if not hsv:
+        return rgb
+    h, s, v = colorsys.rgb_to_hsv(*(c / 255 for c in rgb))
+    dh, ds, dv, sadd, vadd = hsv
+    h = (h + dh / 360) % 1
+    s = min(1, max(0, s + ds if sadd else s * ds))
+    v = min(1, max(0, v + dv if vadd else v * dv))
+    return tuple(round(c * 255) for c in colorsys.hsv_to_rgb(h, s, v))
+
+
+def initial_channels(settings):
+    chans = {}
+    if settings.startswith("kS38,"):
+        body = settings[5:].split(",", 1)[0]
+        for entry in body.split("|"):
+            if not entry:
+                continue
+            p = entry.split("_")
+            d = {p[i]: p[i + 1] for i in range(0, len(p) - 1, 2)}
+            if "6" not in d:
+                continue
+            c = Channel((int(fnum(d, "1", 255)), int(fnum(d, "2", 255)), int(fnum(d, "3", 255))))
+            c.opacity = fnum(d, "7", 1)
+            c.blend = d.get("5") == "1"
+            c.player = int(fnum(d, "4", -1))
+            c.copy = int(fnum(d, "9", 0))
+            c.hsv = parse_hsv(d.get("10"))
+            chans[int(d["6"])] = c
+    return chans
+
+
+class ColorTimeline:
+    """Channel state at any x: colour triggers applied in x order."""
+
+    def __init__(self, settings, objects):
+        start = initial_channels(settings)
+        triggers = []
+        for o in objects:
+            oid = int(fnum(o, "1"))
+            if oid == 899 or oid in LEGACY_TRIGGERS:
+                triggers.append((fnum(o, "2"), oid, o))
+        triggers.sort(key=lambda t: t[0])
+        self.xs = [-1e9]
+        self.states = [start]
+        cur = start
+        for x, oid, o in triggers:
+            target = int(fnum(o, "23", 1)) if oid == 899 else LEGACY_TRIGGERS[oid]
+            if target <= 0:
+                continue
+            cur = dict(cur)
+            c = cur.get(target, Channel(DEFAULTS.get(target, (255, 255, 255)))).clone()
+            c.rgb = (int(fnum(o, "7", 255)), int(fnum(o, "8", 255)), int(fnum(o, "9", 255)))
+            c.opacity = fnum(o, "35", 1)
+            c.blend = o.get("17") == "1"
+            c.player = 1 if o.get("15") == "1" else 2 if o.get("16") == "1" else 0
+            c.copy = int(fnum(o, "50", 0))
+            c.hsv = parse_hsv(o.get("49"))
+            cur[target] = c
+            self.xs.append(x)
+            self.states.append(cur)
+
+    def state(self, x):
+        return self.states[bisect.bisect_right(self.xs, x) - 1]
+
+    def resolve(self, state, cid, depth=0):
+        """(rgb, opacity, additive) of channel cid."""
+        if cid == 1010:
+            return (0, 0, 0), 1.0, False
+        if cid == 1011:
+            return (255, 255, 255), 1.0, False
+        c = state.get(cid)
+        if c is None:
+            rgb = DEFAULTS.get(cid, (255, 255, 255))
+            if cid == 1012:  # "lighter": P1 colour blended toward white
+                p = DEFAULTS[1005]
+                rgb = tuple(int(v + (255 - v) * 0.5) for v in p)
+            return rgb, 1.0, False
+        rgb = c.rgb
+        if c.player in PLAYER:
+            rgb = PLAYER[c.player]
+        if c.copy and depth < 8:
+            rgb, _, _ = self.resolve(state, c.copy, depth + 1)
+            rgb = apply_hsv(rgb, c.hsv)
+        return rgb, c.opacity, c.blend
+
+# ------------------------------------------------------------------ drawing
+
+ZLAYER_DEFAULT = 5  # T1
+
+
+def object_transform(o):
+    rot = fnum(o, "6")
+    sc = fnum(o, "32", 1) or 1
+    sx = fnum(o, "128", 1) * sc
+    sy = fnum(o, "129", 1) * sc
+    if o.get("4") == "1":
+        sx = -sx
+    if o.get("5") == "1":
+        sy = -sy
+    return rot, sx, sy
+
+
+def render_stamp(img, s, rot, sx, sy, R):
+    """Resample a stamp (premultiplied RGBA) into output pixels at R px/unit. Returns (array, ox, oy) where
+    (ox, oy) is the object's position inside the returned array (pixels, y down)."""
+    P = 4.0 * s.scale  # stamp pixels per unit
+    th = math.radians(rot)  # clockwise in GD
+    c, sn = math.cos(th), math.sin(th)
+    # forward: stamp pixel (u, v_down) -> local units -> scaled -> rotated clockwise -> output pixels (y down)
+    def fwd(u, v):
+        lx, ly = (u - s.ax) / P, ((s.h - v) - s.ay) / P
+        lx, ly = lx * sx, ly * sy
+        rx, ry = lx * c + ly * sn, -lx * sn + ly * c
+        return rx * R, -ry * R
+    pts = [fwd(0, 0), fwd(s.w, 0), fwd(0, s.h), fwd(s.w, s.h)]
+    x0 = math.floor(min(p[0] for p in pts)) - 1
+    y0 = math.floor(min(p[1] for p in pts)) - 1
+    x1 = math.ceil(max(p[0] for p in pts)) + 1
+    y1 = math.ceil(max(p[1] for p in pts)) + 1
+    W, H = x1 - x0, y1 - y0
+    if W <= 0 or H <= 0 or W > 8000 or H > 8000:
+        return None
+    # inverse: output pixel (X, Y) relative to the object -> stamp pixel
+    # d = (X/R, -Y/R) ; l = S^-1 Rot^-1 d ; u = ax + lx*P ; v = h - (ay + ly*P)
+    def inv_coeffs():
+        # rx = lx' c + ly' sn ; ry = -lx' sn + ly' c  ->  lx' = rx c - ry sn ; ly' = rx sn + ry c
+        # rx = (X + x0)/R ; ry = -(Y + y0)/R
+        a_rx, c_rx = 1 / R, x0 / R
+        a_ry, c_ry = -1 / R, -y0 / R
+        # lx' = c*rx - sn*ry
+        lx_X, lx_Y, lx_c = c * a_rx, -sn * a_ry, c * c_rx - sn * c_ry
+        ly_X, ly_Y, ly_c = sn * a_rx, c * a_ry, sn * c_rx + c * c_ry
+        lx_X, lx_Y, lx_c = lx_X / sx, lx_Y / sx, lx_c / sx
+        ly_X, ly_Y, ly_c = ly_X / sy, ly_Y / sy, ly_c / sy
+        u = (lx_X * P, lx_Y * P, s.ax + lx_c * P)
+        v = (-ly_X * P, -ly_Y * P, s.h - s.ay - ly_c * P)
+        return (u[0], u[1], u[2], v[0], v[1], v[2])
+    out = img.transform((W, H), Image.AFFINE, inv_coeffs(), resample=Image.BILINEAR)
+    arr = np.asarray(out, dtype=np.float32) / 255.0
+    return arr, -x0, -y0
+
+
+class Canvas:
+    def __init__(self, w, h):
+        self.rgb = np.zeros((h, w, 3), np.float32)
+        self.w, self.h = w, h
+
+    def fill_rect(self, x0, y0, x1, y1, rgb):
+        x0, x1 = max(0, int(x0)), min(self.w, int(x1))
+        y0, y1 = max(0, int(y0)), min(self.h, int(y1))
+        if x0 < x1 and y0 < y1:
+            self.rgb[y0:y1, x0:x1] = np.array(rgb, np.float32) / 255
+
+    def blit(self, arr, px, py, tint, opacity, additive):
+        h, w = arr.shape[:2]
+        x0, y0 = int(round(px)), int(round(py))
+        sx0, sy0 = max(0, -x0), max(0, -y0)
+        sx1, sy1 = min(w, self.w - x0), min(h, self.h - y0)
+        if sx0 >= sx1 or sy0 >= sy1:
+            return
+        src = arr[sy0:sy1, sx0:sx1]
+        rgb = src[..., :3] * (np.array(tint, np.float32) / 255) * opacity
+        a = src[..., 3:4] * opacity
+        dst = self.rgb[y0 + sy0:y0 + sy1, x0 + sx0:x0 + sx1]
+        if additive:
+            np.minimum(dst + rgb, 1, out=dst)
+        else:
+            dst *= 1 - a
+            dst += rgb
+
+    def image(self):
+        return Image.fromarray((np.clip(self.rgb, 0, 1) * 255 + 0.5).astype(np.uint8), "RGB")
+
+
+HITBOX_COLORS = {0: (0, 255, 90), 25: (0, 255, 90), 2: (255, 50, 50), 47: (255, 50, 50)}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sprites", required=True)
+    ap.add_argument("--level", required=True, help="level study folder (with level.txt)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--x0", type=float, default=None)
+    ap.add_argument("--x1", type=float, default=None)
+    ap.add_argument("--strip", type=float, default=1500, help="strip width in units")
+    ap.add_argument("--res", type=float, default=2, help="pixels per unit (a block is 30 units)")
+    ap.add_argument("--hitboxes", action="store_true", help="outline hitboxes from hitboxes.csv")
+    ap.add_argument("--ymax", type=float, default=None)
+    a = ap.parse_args()
+
+    spr = Sprites(a.sprites)
+    meta, objects = read_level(a.level)
+    colors = ColorTimeline(meta.get("settings", ""), objects)
+    R = a.res
+
+    hitboxes = []
+    if a.hitboxes and os.path.exists(os.path.join(a.level, "hitboxes.csv")):
+        with open(os.path.join(a.level, "hitboxes.csv"), newline="") as f:
+            hitboxes = list(csv.DictReader(f))
+
+    # drawable objects with their draw order
+    items, missing = [], set()
+    for i, o in enumerate(objects):
+        oid = int(fnum(o, "1"))
+        s = spr.stamps.get(oid)
+        if s is None:
+            missing.add(oid)
+            continue
+        if s.editor_only or o.get("135") == "1":
+            continue
+        zl = int(fnum(o, "24", 0)) or s.z_layer or ZLAYER_DEFAULT
+        zo = int(fnum(o, "25", 0)) or s.z_order
+        items.append((zl, zo, i, oid, o, s))
+    items.sort(key=lambda t: (t[0], t[1], t[2]))
+    if missing:
+        print("no sprite for ids:", sorted(missing), file=sys.stderr)
+
+    xs = [fnum(o, "2") for o in objects]
+    lx0 = a.x0 if a.x0 is not None else 0
+    lx1 = a.x1 if a.x1 is not None else max(xs) + 300
+    os.makedirs(a.out, exist_ok=True)
+
+    tcache = {}
+    x = lx0
+    n = 0
+    while x < lx1:
+        X0, X1 = x, min(lx1, x + a.strip)
+        near = [t for t in items if X0 - 300 <= fnum(t[4], "2") <= X1 + 300]
+        ytop = a.ymax or max([fnum(t[4], "3") for t in near] + [300]) + 90
+        ybot = -90
+        W, H = int((X1 - X0) * R), int((ytop - ybot) * R)
+        cv = Canvas(W, H)
+        to_px = lambda lx, ly: ((lx - X0) * R, (ytop - ly) * R)
+
+        # background and ground, per 30-unit column, in the colours of that x
+        for cx in np.arange(X0, X1, 30):
+            st = colors.state(cx)
+            bg, _, _ = colors.resolve(st, 1000)
+            gr, _, _ = colors.resolve(st, 1001)
+            ln, _, _ = colors.resolve(st, 1002)
+            px0, _ = to_px(cx, 0)
+            px1, _ = to_px(cx + 30, 0)
+            _, gy = to_px(0, 0)
+            cv.fill_rect(px0, 0, px1 + 1, gy, bg)
+            cv.fill_rect(px0, gy, px1 + 1, H, gr)
+            cv.fill_rect(px0, gy - R, px1 + 1, gy + R, ln)
+
+        for zl, zo, i, oid, o, s in near:
+            ox, oy = fnum(o, "2"), fnum(o, "3")
+            st = colors.state(ox)
+            rot, sx, sy = object_transform(o)
+            layers = [("base", s.base_color, "21", "41", "43")]
+            if s.has_detail:
+                d = ("detail", s.detail_color, "22", "42", "44")
+                layers = [d] + layers if s.detail_z < 0 else layers + [d]
+            for layer, defcol, ckey, hsvon, hsvkey in layers:
+                key = (oid, layer, rot, sx, sy)
+                if key not in tcache:
+                    tcache[key] = render_stamp(spr.crop(s, layer), s, rot, sx, sy, R)
+                r = tcache[key]
+                if r is None:
+                    continue
+                arr, ax, ay = r
+                cid = int(fnum(o, ckey, 0)) or defcol or 1004
+                rgb, op, add = colors.resolve(st, cid)
+                if o.get(hsvon) == "1":
+                    rgb = apply_hsv(rgb, parse_hsv(o.get(hsvkey)))
+                px, py = to_px(ox, oy)
+                cv.blit(arr, px - ax, py - ay, rgb, op, add)
+
+        img = cv.image()
+        if hitboxes:
+            dr = ImageDraw.Draw(img)
+            for hb in hitboxes:
+                t = int(hb["type"])
+                if t == 7:
+                    continue
+                cx = float(hb["x"])
+                if cx < X0 - 100 or cx > X1 + 100:
+                    continue
+                col = HITBOX_COLORS.get(t, (255, 230, 0))
+                rad = float(hb["radius"])
+                if rad > 0:
+                    px, py = to_px(cx, float(hb["y"]))
+                    dr.ellipse((px - rad * R, py - rad * R, px + rad * R, py + rad * R), outline=col)
+                else:
+                    rx, ry, rw, rh = (float(hb[k]) for k in ("rect_x", "rect_y", "rect_w", "rect_h"))
+                    if rw <= 0 or rh <= 0:
+                        continue
+                    p0, p1 = to_px(rx, ry + rh), to_px(rx + rw, ry)
+                    dr.rectangle((p0[0], p0[1], p1[0], p1[1]), outline=col)
+        name = os.path.join(a.out, f"x{int(X0):06}.png")
+        img.save(name, optimize=True)
+        print(name, img.size)
+        x = X1
+        n += 1
+
+
+if __name__ == "__main__":
+    main()

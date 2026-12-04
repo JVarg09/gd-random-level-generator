@@ -9,4 +9,6 @@ bool enabled();
 std::filesystem::path currentDir();
 // Renders every object ID to labelled sheets in study/atlas (runs over several frames).
 void buildAtlas();
+// Exports every object's base and detail sprites, untinted, to study/sprites for the outside level renderer.
+void exportSprites();
 }

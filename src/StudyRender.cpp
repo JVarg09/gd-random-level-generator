@@ -249,6 +249,226 @@ public:
     }
 };
 
+
+// ---------------------------------------------------------------- sprite stamps
+// Every object drawn on its own, untinted, at 4 px per level unit, on transparent sheets: one sheet with the
+// base layer (the main sprite and its children) and a matching sheet with the detail layer (the colour sprite),
+// so an outside renderer can tint each layer with the level's colour channels the way the game does.
+// The sheets hold premultiplied alpha (straight from the GPU).
+
+constexpr float PPU = 4.f;           // pixels per level unit (the game's UHD textures are 120 px per block)
+constexpr float PAGE = 1024.f;       // page size in units -> 4096 px
+constexpr float PAD = 1.5f;          // units of empty space around each stamp
+constexpr float MAX_STAMP = 256.f;   // bigger objects are scaled down to fit this many units
+
+// bounding box of everything visible under `n` (in world space; the object is not in a scene, so world = parent chain)
+void visualBounds(CCNode* n, CCNode* skip, CCRect& out, bool& any) {
+    if (!n || n == skip || !n->isVisible()) return;
+    auto cs = n->getContentSize();
+    if (cs.width > 0.01f && cs.height > 0.01f && typeinfo_cast<CCSprite*>(n)) {
+        auto r = CCRectApplyAffineTransform(CCRect(0, 0, cs.width, cs.height), n->nodeToWorldTransform());
+        if (!any) { out = r; any = true; }
+        else {
+            float x0 = std::min(out.getMinX(), r.getMinX()), y0 = std::min(out.getMinY(), r.getMinY());
+            float x1 = std::max(out.getMaxX(), r.getMaxX()), y1 = std::max(out.getMaxY(), r.getMaxY());
+            out = CCRect(x0, y0, x1 - x0, y1 - y0);
+        }
+    }
+    if (auto ch = n->getChildren()) {
+        for (auto c : CCArrayExt<CCNode*>(ch)) visualBounds(c, skip, out, any);
+    }
+}
+
+class StampJob : public CCObject {
+public:
+    std::vector<std::pair<int, std::string>> keys;
+    std::set<int> skip;
+    std::filesystem::path dir;
+    std::ofstream csv;
+    size_t next = 0;
+    int page = 0, done = 0;
+    Notification* note = nullptr;
+
+    // current page
+    CCNode* baseRoot = nullptr;
+    CCNode* detailRoot = nullptr;
+    float shelfX = 0, shelfY = 0, shelfH = 0;   // in units, y measured from the top of the page
+    std::string pending;                        // csv rows of the current page
+
+    static void start() {
+        auto job = new StampJob();
+        if (!job->init()) { delete job; return; }
+        CCScheduler::get()->scheduleSelector(schedule_selector(StampJob::step), job, 0.f, false);
+        job->release();
+    }
+
+    bool init() {
+        dir = folder() / "sprites";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        {
+            std::ifstream cur(dir / "_current.txt");
+            int bad = 0;
+            if (cur >> bad) {
+                std::ofstream(dir / "_skip.txt", std::ios::app) << bad << "\n";
+                log::warn("Sprite export: object {} crashed last time, skipping it", bad);
+            }
+            std::ifstream sk(dir / "_skip.txt");
+            int id;
+            while (sk >> id) skip.insert(id);
+        }
+        auto tb = ObjectToolbox::sharedState();
+        if (!tb) return false;
+        for (auto const& [id, frame] : tb->m_allKeys) keys.emplace_back(id, frame);
+        std::sort(keys.begin(), keys.end());
+
+        csv.open(dir / "sprites.csv", std::ios::binary | std::ios::trunc);
+        // x, y, w, h: the stamp's rectangle on the page in pixels (y from the top)
+        // ax, ay: where the object's position lies inside the stamp, in pixels from the stamp's left / bottom edge
+        // scale: 1 unless the object was shrunk to fit; pixels per unit = 4 * scale
+        csv << "id,frame,type,page,x,y,w,h,ax,ay,scale,has_detail,detail_z,base_color,detail_color,z_layer,z_order,"
+               "color_zlayer_related,high_detail,status\n";
+        newPage();
+        note = Notification::create(fmt::format("Exporting sprites: 0 / {}", keys.size()), NotificationIcon::Loading, 0.f);
+        note->retain();
+        note->show();
+        return true;
+    }
+
+    void newPage() {
+        if (baseRoot) baseRoot->release();
+        if (detailRoot) detailRoot->release();
+        baseRoot = CCNode::create();
+        detailRoot = CCNode::create();
+        baseRoot->retain();
+        detailRoot->retain();
+        shelfX = shelfY = shelfH = 0;
+        pending.clear();
+    }
+
+    void flushPage() {
+        if (pending.empty()) return;
+        int px = (int)(PAGE * PPU);
+        auto base = renderNode(baseRoot, PAGE, PAGE, px, px, { 0, 0, 0, 0 });
+        auto detail = renderNode(detailRoot, PAGE, PAGE, px, px, { 0, 0, 0, 0 });
+        auto save = [](CCImage* img, std::filesystem::path f) {
+            if (!img) return;
+            std::thread([img, f] { img->saveToFile(f.string().c_str(), false); img->release(); }).detach();
+        };
+        save(base, dir / fmt::format("base_{:02}.png", page));
+        save(detail, dir / fmt::format("detail_{:02}.png", page));
+        csv << pending;
+        csv.flush();
+        page++;
+        newPage();
+    }
+
+    void finish() {
+        flushPage();
+        CCScheduler::get()->unscheduleSelector(schedule_selector(StampJob::step), this);
+        csv.close();
+        if (baseRoot) { baseRoot->release(); baseRoot = nullptr; }
+        if (detailRoot) { detailRoot->release(); detailRoot = nullptr; }
+        std::error_code ec;
+        std::filesystem::remove(dir / "_current.txt", ec);
+        if (note) {
+            note->setString(fmt::format("Sprites exported: {} objects on {} pages", done, page));
+            note->setIcon(NotificationIcon::Success);
+            note->setTime(4.f);
+            note->release();
+            note = nullptr;
+        }
+    }
+
+    void row(int id, std::string const& frame, int type, std::string_view status) {
+        pending += fmt::format("{},{},{},-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{}\n", id, frame, type, status);
+    }
+
+    void step(float) {
+        for (int n = 0; n < 120 && next < keys.size(); n++, next++) {
+            auto [id, frame] = keys[next];
+            if (skip.contains(id)) { row(id, frame, -1, "skipped"); continue; }
+            { std::ofstream cur(dir / "_current.txt", std::ios::trunc); cur << id; }
+
+            auto obj = GameObject::createWithKey(id);
+            if (!obj) { row(id, frame, -1, "null"); continue; }
+            int type = (int)obj->m_objectType;
+            if (obj->m_colorSprite && !obj->m_colorSprite->getParent()) obj->addColorSpriteToSelf();
+            if (obj->m_glowSprite && obj->m_glowSprite->getParent()) obj->m_glowSprite->setVisible(false);
+            obj->setColor({ 255, 255, 255 });
+            obj->setOpacity(255);
+            auto detailSpr = obj->m_colorSprite && obj->m_colorSprite->getParent() == obj ? obj->m_colorSprite : nullptr;
+            if (detailSpr) { detailSpr->setColor({ 255, 255, 255 }); detailSpr->setOpacity(255); }
+
+            // measure at the origin, scale 1
+            auto holder = CCNode::create();
+            holder->addChild(obj);
+            obj->setPosition({ 0, 0 });
+            CCRect box;
+            bool any = false;
+            visualBounds(obj, obj->m_glowSprite, box, any);
+            if (!any || box.size.width < 0.25f || box.size.height < 0.25f) {
+                obj->removeFromParent();
+                row(id, frame, type, "empty");
+                continue;
+            }
+            float big = std::max(box.size.width, box.size.height);
+            float s = big > MAX_STAMP ? MAX_STAMP / big : 1.f;
+            float w = box.size.width * s + 2 * PAD, h = box.size.height * s + 2 * PAD;
+
+            // shelf packing, top to bottom
+            if (shelfX + w > PAGE) { shelfX = 0; shelfY += shelfH; shelfH = 0; }
+            if (shelfY + h > PAGE) {
+                obj->removeFromParent();
+                flushPage();
+                next--; n--;     // retry this object on the fresh page
+                continue;
+            }
+            float sx = shelfX, sy = shelfY;
+            shelfX += w;
+            shelfH = std::max(shelfH, h);
+
+            // stamp's bottom-left corner in page coordinates (y up)
+            float left = sx + PAD, bottom = PAGE - (sy + h) + PAD;
+            CCPoint pos = { left - box.origin.x * s, bottom - box.origin.y * s };
+
+            obj->removeFromParent();
+            obj->setScale(s);
+            obj->setPosition(pos);
+            baseRoot->addChild(obj);
+
+            int detailZ = 0;
+            if (detailSpr) {
+                // the colour sprite moves to a stand-in parent with the object's exact transform
+                detailZ = detailSpr->getZOrder();
+                auto stand = CCNode::create();
+                stand->setContentSize(obj->getContentSize());
+                stand->setAnchorPoint(obj->getAnchorPoint());
+                stand->setScaleX(obj->getScaleX());
+                stand->setScaleY(obj->getScaleY());
+                stand->setRotation(obj->getRotation());
+                stand->setPosition(pos);
+                detailSpr->retain();
+                detailSpr->removeFromParent();
+                stand->addChild(detailSpr, detailZ);
+                detailSpr->release();
+                detailRoot->addChild(stand);
+            }
+
+            float ax = (pos.x - (left - PAD)) * PPU, ay = (pos.y - (bottom - PAD)) * PPU;
+            int baseCol = obj->m_baseColor ? obj->m_baseColor->m_defaultColorID : 0;
+            int detailCol = obj->m_detailColor ? obj->m_detailColor->m_defaultColorID : 0;
+            pending += fmt::format("{},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},{},{},{},{},{},{},{},ok\n", id, frame, type, page,
+                (int)std::round(sx * PPU), (int)std::round(sy * PPU), (int)std::round(w * PPU), (int)std::round(h * PPU), ax, ay, s,
+                detailSpr ? 1 : 0, detailZ, baseCol, detailCol, (int)obj->m_defaultZLayer, obj->m_defaultZOrder,
+                obj->m_colorZLayerRelated ? 1 : 0, obj->m_isHighDetail ? 1 : 0);
+            done++;
+        }
+        if (note) note->setString(fmt::format("Exporting sprites: {} / {}", next, keys.size()));
+        if (next >= keys.size()) finish();
+    }
+};
+
 // ---------------------------------------------------------------- level snapshots
 
 bool snapshotsOn() {
@@ -258,6 +478,7 @@ bool snapshotsOn() {
 } // namespace
 
 void buildAtlas() { AtlasJob::start(); }
+void exportSprites() { StampJob::start(); }
 
 } // namespace study
 

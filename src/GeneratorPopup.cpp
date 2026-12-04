@@ -77,7 +77,7 @@ bool GeneratorPopup::init() {
             FLAlertLayer::create("Study files", dir.string(), "OK")->show();
         }
     });
-    menu->addChildAtPosition(studyBtn, Anchor::Bottom, ccp(-60, 20));
+    menu->addChildAtPosition(studyBtn, Anchor::Bottom, ccp(-105, 20));
 
     auto atlasSpr = ButtonSprite::create("Object atlas", "bigFont.fnt", "GJ_button_05.png");
     atlasSpr->setScale(0.45f);
@@ -87,7 +87,17 @@ bool GeneratorPopup::init() {
             "It takes a few seconds and the game may stutter.",
             "Cancel", "Render", [](auto, bool render) { if (render) study::buildAtlas(); });
     });
-    menu->addChildAtPosition(atlasBtn, Anchor::Bottom, ccp(60, 20));
+    menu->addChildAtPosition(atlasBtn, Anchor::Bottom, ccp(0, 20));
+
+    auto spritesSpr = ButtonSprite::create("Export sprites", "bigFont.fnt", "GJ_button_05.png");
+    spritesSpr->setScale(0.45f);
+    auto spritesBtn = CCMenuItemExt::createSpriteExtra(spritesSpr, [](auto) {
+        createQuickPopup("Export sprites",
+            "Save every object's sprites, uncoloured, to <cg>study/sprites</c> so levels can be drawn outside the game?\n"
+            "It takes a few seconds and the game may stutter.",
+            "Cancel", "Export", [](auto, bool go) { if (go) study::exportSprites(); });
+    });
+    menu->addChildAtPosition(spritesBtn, Anchor::Bottom, ccp(110, 20));
 
     return true;
 }
