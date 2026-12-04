@@ -92,8 +92,11 @@ GameObject* makeObject(int id) {
         std::ofstream(folder() / "object_setup.txt", std::ios::trunc)
             << "spike type after createWithKey: " << before << "\nafter customSetup: " << after << "\nmode: " << s_setupMode << "\n";
     }
-    auto obj = makeObject(id);
+    mark(id, 1);
+    auto obj = GameObject::createWithKey(id);
+    mark(id, 2);
     if (obj && s_setupMode == 1) obj->customSetup();
+    mark(id, 3);
     return obj;
 }
 
