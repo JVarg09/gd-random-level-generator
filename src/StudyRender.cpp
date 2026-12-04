@@ -5,6 +5,7 @@
 
 #include <Geode/Geode.hpp>
 #include <Geode/binding/GameObject.hpp>
+#include <Geode/binding/EffectGameObject.hpp>
 #include <Geode/binding/ObjectToolbox.hpp>
 #include <Geode/binding/PlayerObject.hpp>
 #include <Geode/binding/UILayer.hpp>
@@ -95,7 +96,9 @@ GameObject* makeObject(int id) {
     mark(id, 1);
     auto obj = GameObject::createWithKey(id);
     mark(id, 2);
-    if (obj && s_setupMode == 1) obj->customSetup();
+    // triggers, orbs, pads, portals and coins (EffectGameObject) crash in customSetup outside a level, and their
+    // look does not depend on it, so they keep the plain createWithKey setup
+    if (obj && s_setupMode == 1 && !typeinfo_cast<EffectGameObject*>(obj)) obj->customSetup();
     mark(id, 3);
     return obj;
 }
@@ -433,11 +436,26 @@ public:
             mark(id, 4);
             if (obj->m_colorSprite && !obj->m_colorSprite->getParent()) obj->addColorSpriteToSelf();
             mark(id, 5);
+            // the game attaches most colour (detail) sprites only when a level loads; they use the frame
+            // "<name>_color_001.png" next to the object's own "<name>_001.png", so add that frame ourselves
+            CCSprite* madeDetail = nullptr;
+            if (!obj->m_colorSprite && frame.ends_with("_001.png") && frame.find("_color_") == std::string::npos) {
+                auto colorFrame = frame.substr(0, frame.size() - 8) + "_color_001.png";
+                if (CCSpriteFrameCache::get()->spriteFrameByName(colorFrame.c_str())) {
+                    madeDetail = CCSprite::createWithSpriteFrameName(colorFrame.c_str());
+                    if (madeDetail) {
+                        auto cs = obj->getContentSize();
+                        madeDetail->setPosition({ cs.width / 2, cs.height / 2 });
+                        obj->addChild(madeDetail, -1);
+                    }
+                }
+            }
+            mark(id, 51);
             if (obj->m_glowSprite && obj->m_glowSprite->getParent()) obj->m_glowSprite->setVisible(false);
             // plain sprite setters: the GameObject overrides also update level state that does not exist here
             obj->CCSprite::setColor({ 255, 255, 255 });
             obj->CCSprite::setOpacity(255);
-            auto detailSpr = obj->m_colorSprite && obj->m_colorSprite->getParent() == obj ? obj->m_colorSprite : nullptr;
+            CCSprite* detailSpr = obj->m_colorSprite && obj->m_colorSprite->getParent() == obj ? obj->m_colorSprite : madeDetail;
             if (detailSpr) { detailSpr->setColor({ 255, 255, 255 }); detailSpr->setOpacity(255); }
 
             // measure at the origin, scale 1
@@ -502,6 +520,7 @@ public:
             float ax = (pos.x - (left - PAD)) * PPU, ay = (pos.y - (bottom - PAD)) * PPU;
             int baseCol = obj->m_baseColor ? obj->m_baseColor->m_defaultColorID : 0;
             int detailCol = obj->m_detailColor ? obj->m_detailColor->m_defaultColorID : 0;
+            if (detailSpr == madeDetail && madeDetail) detailCol = -1; // detail added by us: default unknown
             mark(id, 10);
             pending += fmt::format("{},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},{},{},{},{},{},{},{},ok\n", id, frame, type, page,
                 (int)std::round(sx * PPU), (int)std::round(sy * PPU), (int)std::round(w * PPU), (int)std::round(h * PPU), ax, ay, s,
