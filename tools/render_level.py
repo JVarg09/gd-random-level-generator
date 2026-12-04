@@ -8,8 +8,8 @@ Inputs (all written by the mod's study tools):
 
   python render_level.py --sprites study/sprites --level study/Blast_Processing_17 --out out/ [--x0 9000 --x1 12000]
 
-The level is cut into strips (--strip units wide). Each object is tinted with the colour its channels have at the
-object's x position (colour triggers are applied instantly, in x order). Move / alpha / toggle triggers are ignored,
+The level is cut into strips (--strip units wide). Each object is tinted with the colour its channels have when the
+player reaches the object's x (colour triggers fade over their duration, timed with the speed portals). Move / alpha / toggle triggers are ignored,
 so objects are drawn where the level file places them.
 """
 import argparse
@@ -157,59 +157,125 @@ def initial_channels(settings):
     return chans
 
 
-class ColorTimeline:
-    """Channel state at any x: colour triggers applied in x order."""
+SPEEDS = {200: 251.16, 201: 311.58, 202: 387.42, 203: 468.0, 1334: 576.0}
+START_SPEED = {0: 311.58, 1: 251.16, 2: 387.42, 3: 468.0, 4: 576.0}
+
+
+class Clock:
+    """Level x -> seconds since the start, following speed portals."""
 
     def __init__(self, settings, objects):
-        start = initial_channels(settings)
-        triggers = []
+        sp = 311.58
+        p = settings.split(",")
+        for i in range(0, len(p) - 1):
+            if p[i] == "kA4":
+                try:
+                    sp = START_SPEED.get(int(p[i + 1]), sp)
+                except ValueError:
+                    pass
+        portals = sorted((fnum(o, "2"), SPEEDS[int(fnum(o, "1"))]) for o in objects if int(fnum(o, "1")) in SPEEDS)
+        self.xs, self.ts, self.speeds = [0.0], [0.0], [sp]
+        for x, v in portals:
+            if x <= self.xs[-1]:
+                continue
+            self.ts.append(self.ts[-1] + (x - self.xs[-1]) / self.speeds[-1])
+            self.xs.append(x)
+            self.speeds.append(v)
+
+    def t(self, x):
+        i = max(0, bisect.bisect_right(self.xs, x) - 1)
+        return self.ts[i] + (x - self.xs[i]) / self.speeds[i]
+
+
+def lerp(a, b, f):
+    return tuple(round(x + (y - x) * f) for x, y in zip(a, b))
+
+
+class ColorTimeline:
+    """Channel colours at any x. Colour triggers fire when the player reaches them and fade over their duration."""
+
+    def __init__(self, settings, objects):
+        self.clock = Clock(settings, objects)
+        self.start = initial_channels(settings)
+        per = {}
         for o in objects:
             oid = int(fnum(o, "1"))
-            if oid == 899 or oid in LEGACY_TRIGGERS:
-                triggers.append((fnum(o, "2"), oid, o))
-        triggers.sort(key=lambda t: t[0])
-        self.xs = [-1e9]
-        self.states = [start]
-        cur = start
-        for x, oid, o in triggers:
+            if oid != 899 and oid not in LEGACY_TRIGGERS:
+                continue
             target = int(fnum(o, "23", 1)) if oid == 899 else LEGACY_TRIGGERS[oid]
             if target <= 0:
                 continue
-            cur = dict(cur)
-            c = cur.get(target, Channel(DEFAULTS.get(target, (255, 255, 255)))).clone()
-            c.rgb = (int(fnum(o, "7", 255)), int(fnum(o, "8", 255)), int(fnum(o, "9", 255)))
+            c = Channel((int(fnum(o, "7", 255)), int(fnum(o, "8", 255)), int(fnum(o, "9", 255))))
             c.opacity = fnum(o, "35", 1)
             c.blend = o.get("17") == "1"
             c.player = 1 if o.get("15") == "1" else 2 if o.get("16") == "1" else 0
             c.copy = int(fnum(o, "50", 0))
             c.hsv = parse_hsv(o.get("49"))
-            cur[target] = c
-            self.xs.append(x)
-            self.states.append(cur)
+            per.setdefault(target, []).append((self.clock.t(fnum(o, "2")), max(0.0, fnum(o, "10", 0.5)), c))
+        # per channel: trigger times, and the colour each fade starts from
+        self.tl = {}
+        for cid, lst in per.items():
+            lst.sort(key=lambda t: t[0])
+            base = self.start.get(cid) or Channel(DEFAULTS.get(cid, (255, 255, 255)))
+            starts, times = [], []
+            prev = None
+            for t0, dur, c in lst:
+                if prev is None:
+                    s0 = (base.rgb, base.opacity)
+                else:
+                    s0 = self._eval(prev, t0)
+                starts.append(s0)
+                times.append(t0)
+                prev = (t0, dur, c, s0)
+            self.tl[cid] = (times, [(t0, dur, c, s0) for (t0, dur, c), s0 in zip(lst, starts)])
+        self.cache = {}
 
-    def state(self, x):
-        return self.states[bisect.bisect_right(self.xs, x) - 1]
+    @staticmethod
+    def _eval(entry, t):
+        t0, dur, c, (srgb, sop) = entry
+        f = 1.0 if dur <= 0 else min(1.0, max(0.0, (t - t0) / dur))
+        return lerp(srgb, c.rgb, f), sop + (c.opacity - sop) * f
 
-    def resolve(self, state, cid, depth=0):
-        """(rgb, opacity, additive) of channel cid."""
+    def channel(self, cid, t):
+        """(Channel settings in force, rgb, opacity) at time t."""
+        base = self.start.get(cid)
+        if cid in self.tl:
+            times, entries = self.tl[cid]
+            i = bisect.bisect_right(times, t) - 1
+            if i >= 0:
+                rgb, op = self._eval(entries[i], t)
+                return entries[i][2], rgb, op
+        if base is None:
+            return None, DEFAULTS.get(cid, (255, 255, 255)), 1.0
+        return base, base.rgb, base.opacity
+
+    def resolve(self, x, cid, depth=0):
+        """(rgb, opacity, additive) of channel cid when the player is at x."""
+        key = (cid, int(x))
+        if depth == 0 and key in self.cache:
+            return self.cache[key]
         if cid == 1010:
-            return (0, 0, 0), 1.0, False
-        if cid == 1011:
-            return (255, 255, 255), 1.0, False
-        c = state.get(cid)
-        if c is None:
-            rgb = DEFAULTS.get(cid, (255, 255, 255))
-            if cid == 1012:  # "lighter": P1 colour blended toward white
+            r = ((0, 0, 0), 1.0, False)
+        elif cid == 1011:
+            r = ((255, 255, 255), 1.0, False)
+        else:
+            t = self.clock.t(x)
+            c, rgb, op = self.channel(cid, t)
+            blend = bool(c and c.blend)
+            if c is None and cid == 1012:
                 p = DEFAULTS[1005]
                 rgb = tuple(int(v + (255 - v) * 0.5) for v in p)
-            return rgb, 1.0, False
-        rgb = c.rgb
-        if c.player in PLAYER:
-            rgb = PLAYER[c.player]
-        if c.copy and depth < 8:
-            rgb, _, _ = self.resolve(state, c.copy, depth + 1)
-            rgb = apply_hsv(rgb, c.hsv)
-        return rgb, c.opacity, c.blend
+            if c is not None:
+                if c.player in PLAYER:
+                    rgb = PLAYER[c.player]
+                if c.copy and depth < 8:
+                    rgb, _, _ = self.resolve(x, c.copy, depth + 1)
+                    rgb = apply_hsv(rgb, c.hsv)
+            r = (rgb, op, blend)
+        if depth == 0:
+            self.cache[key] = r
+        return r
+
 
 # ------------------------------------------------------------------ drawing
 
@@ -362,10 +428,9 @@ def main():
 
         # background and ground, per 30-unit column, in the colours of that x
         for cx in np.arange(X0, X1, 30):
-            st = colors.state(cx)
-            bg, _, _ = colors.resolve(st, 1000)
-            gr, _, _ = colors.resolve(st, 1001)
-            ln, _, _ = colors.resolve(st, 1002)
+            bg, _, _ = colors.resolve(cx, 1000)
+            gr, _, _ = colors.resolve(cx, 1001)
+            ln, _, _ = colors.resolve(cx, 1002)
             px0, _ = to_px(cx, 0)
             px1, _ = to_px(cx + 30, 0)
             _, gy = to_px(0, 0)
@@ -375,7 +440,6 @@ def main():
 
         for zl, zo, i, oid, o, s in near:
             ox, oy = fnum(o, "2"), fnum(o, "3")
-            st = colors.state(ox)
             rot, sx, sy = object_transform(o)
             layers = [("base", s.base_color, "21", "41", "43")]
             if s.has_detail:
@@ -390,7 +454,7 @@ def main():
                     continue
                 arr, ax, ay = r
                 cid = int(fnum(o, ckey, 0)) or defcol or 1004
-                rgb, op, add = colors.resolve(st, cid)
+                rgb, op, add = colors.resolve(ox, cid)
                 if o.get(hsvon) == "1":
                     rgb = apply_hsv(rgb, parse_hsv(o.get(hsvkey)))
                 px, py = to_px(ox, oy)

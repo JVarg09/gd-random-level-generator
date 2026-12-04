@@ -46,6 +46,31 @@ void saveInBackground(CCImage* img, std::filesystem::path file) {
     }).detach();
 }
 
+
+// Objects made with createWithKey outside a level are missing the per-ID setup the level loader gives them
+// (object type, colour sprite, default colours and layers). customSetup() is that per-ID setup; it is only run
+// when a probe shows createWithKey left it out, so it is never applied twice.
+int s_setupMode = -1; // -1 unknown, 0 not needed, 1 call customSetup
+
+GameObject* makeObject(int id) {
+    if (s_setupMode < 0) {
+        s_setupMode = 0;
+        auto probe = GameObject::createWithKey(8); // spike: must come out as a hazard
+        int before = probe ? (int)probe->m_objectType : -1;
+        int after = before;
+        if (probe && before != 2) {
+            probe->customSetup();
+            after = (int)probe->m_objectType;
+            if (after == 2) s_setupMode = 1;
+        }
+        std::ofstream(folder() / "object_setup.txt", std::ios::trunc)
+            << "spike type after createWithKey: " << before << "\nafter customSetup: " << after << "\nmode: " << s_setupMode << "\n";
+    }
+    auto obj = makeObject(id);
+    if (obj && s_setupMode == 1) obj->customSetup();
+    return obj;
+}
+
 // ---------------------------------------------------------------- object atlas
 
 constexpr int COLS = 10, ROWS = 10, PER_SHEET = COLS * ROWS;
@@ -171,7 +196,7 @@ public:
                 status = "skipped";
             } else {
                 { std::ofstream cur(dir / "_current.txt", std::ios::trunc); cur << id; }
-                auto obj = GameObject::createWithKey(id);
+                auto obj = makeObject(id);
                 if (!obj) {
                     status = "null";
                 } else {
@@ -390,7 +415,7 @@ public:
             if (skip.contains(id)) { row(id, frame, -1, "skipped"); continue; }
             { std::ofstream cur(dir / "_current.txt", std::ios::trunc); cur << id; }
 
-            auto obj = GameObject::createWithKey(id);
+            auto obj = makeObject(id);
             if (!obj) { row(id, frame, -1, "null"); continue; }
             int type = (int)obj->m_objectType;
             if (obj->m_colorSprite && !obj->m_colorSprite->getParent()) obj->addColorSpriteToSelf();
