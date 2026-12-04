@@ -90,10 +90,11 @@ void event(GJBaseGameLayer* gl, PlayerObject* p, std::string_view type, std::str
 }
 
 void sample(GJBaseGameLayer* gl, PlayerObject* p) {
-    R.ticks += fmt::format("{},{},{:.5f},{:.3f},{:.3f},{:.4f},{},{},{},{:.2f},{},{},{}\n", R.attempt, R.tick,
+    auto const& pr = p->getObjectRect();
+    R.ticks += fmt::format("{},{},{:.5f},{:.3f},{:.3f},{:.4f},{},{},{},{:.2f},{},{},{},{:.2f},{:.2f}\n", R.attempt, R.tick,
         gl->m_gameState.m_levelTime, p->m_position.x, p->m_position.y, p->m_yVelocity, modeOf(p),
         p->m_vehicleSize < 1.f ? 1 : 0, p->m_isUpsideDown ? 1 : 0, p->m_playerSpeed, p->m_isOnGround ? 1 : 0,
-        R.holding ? 1 : 0, p->m_isDead ? 1 : 0);
+        R.holding ? 1 : 0, p->m_isDead ? 1 : 0, pr.size.width, pr.size.height);
     if (R.ticks.size() > (1 << 20)) R.flush();
 }
 
@@ -127,10 +128,27 @@ void start(PlayLayer* pl) {
         }
     }
 
+    // the hitbox GD actually uses for each object (same order as level.txt), in level units
+    {
+        std::ofstream f(R.dir / "hitboxes.csv", std::ios::binary | std::ios::trunc);
+        f << "index,id,type,x,y,rect_x,rect_y,rect_w,rect_h,radius,rotation,scale_x,scale_y\n";
+        if (pl->m_objects) {
+            int i = 0;
+            for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
+                if (!obj) { i++; continue; }
+                auto pos = obj->getRealPosition();
+                auto const& r = obj->getObjectRect();
+                f << fmt::format("{},{},{},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.3f},{:.2f},{:.3f},{:.3f}\n", i++, obj->m_objectID,
+                    (int)obj->m_objectType, pos.x, pos.y, r.origin.x, r.origin.y, r.size.width, r.size.height,
+                    obj->m_objectRadius, obj->getObjectRotation(), obj->m_scaleX, obj->m_scaleY);
+            }
+        }
+    }
+
     auto stamp = timestamp();
     R.ticksFile.open(R.dir / fmt::format("ticks_{}.csv", stamp), std::ios::binary | std::ios::trunc);
     R.eventsFile.open(R.dir / fmt::format("events_{}.csv", stamp), std::ios::binary | std::ios::trunc);
-    R.ticksFile << "attempt,tick,time,x,y,vy,mode,mini,upside,speed,ground,hold,dead\n";
+    R.ticksFile << "attempt,tick,time,x,y,vy,mode,mini,upside,speed,ground,hold,dead,player_w,player_h\n";
     R.eventsFile << "attempt,tick,time,x,y,event,info\n";
     R.attempt = 0;
     R.tick = 0;
