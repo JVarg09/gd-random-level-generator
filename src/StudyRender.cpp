@@ -52,9 +52,35 @@ void saveInBackground(CCImage* img, std::filesystem::path file) {
 // when a probe shows createWithKey left it out, so it is never applied twice.
 int s_setupMode = -1; // -1 unknown, 0 not needed, 1 call customSetup
 
+// Crash breadcrumbs: "<id> <step>" is written (and flushed) before each risky step, so after a hard crash
+// the next run knows which object and which step killed the game.
+std::filesystem::path s_markFile;
+void mark(int id, int step) {
+    if (s_markFile.empty()) return;
+    std::ofstream f(s_markFile, std::ios::trunc);
+    f << id << " " << step << std::flush;
+}
+
+// reads the breadcrumb a crashed run left behind: adds the object to the skip list and logs the step
+void recoverFromCrash(std::filesystem::path const& dir, std::set<int>& skip) {
+    std::ifstream cur(dir / "_current.txt");
+    std::string line;
+    if (std::getline(cur, line) && !line.empty()) {
+        int bad = std::atoi(line.c_str());
+        std::ofstream(dir / "_skip.txt", std::ios::app) << bad << "\n";
+        std::ofstream(dir / "_crashes.txt", std::ios::app) << line << "\n";
+        log::warn("Object {} crashed last time (id step: {}), skipping it", bad, line);
+    }
+    cur.close();
+    std::ifstream sk(dir / "_skip.txt");
+    int id;
+    while (sk >> id) skip.insert(id);
+}
+
 GameObject* makeObject(int id) {
     if (s_setupMode < 0) {
         s_setupMode = 0;
+        mark(8, 0);
         auto probe = GameObject::createWithKey(8); // spike: must come out as a hazard
         int before = probe ? (int)probe->m_objectType : -1;
         int after = before;
@@ -125,17 +151,8 @@ public:
         std::filesystem::create_directories(dir, ec);
 
         // an object that crashed the game during the previous run is skipped from now on
-        {
-            std::ifstream cur(dir / "_current.txt");
-            int bad = 0;
-            if (cur >> bad) {
-                std::ofstream(dir / "_skip.txt", std::ios::app) << bad << "\n";
-                log::warn("Object atlas: object {} crashed last time, skipping it", bad);
-            }
-            std::ifstream sk(dir / "_skip.txt");
-            int id;
-            while (sk >> id) skip.insert(id);
-        }
+        recoverFromCrash(dir, skip);
+        s_markFile = dir / "_current.txt";
 
         auto tb = ObjectToolbox::sharedState();
         if (!tb) return false;
@@ -157,6 +174,7 @@ public:
         csv.close();
         std::error_code ec;
         std::filesystem::remove(dir / "_current.txt", ec);
+        s_markFile.clear();
         if (note) {
             note->setString(fmt::format("Object atlas done: {} objects on {} sheets", done, sheet));
             note->setIcon(NotificationIcon::Success);
@@ -195,8 +213,7 @@ public:
             if (skip.contains(id)) {
                 status = "skipped";
             } else {
-                { std::ofstream cur(dir / "_current.txt", std::ios::trunc); cur << id; }
-                auto obj = makeObject(id);
+                                auto obj = makeObject(id);
                 if (!obj) {
                     status = "null";
                 } else {
@@ -331,17 +348,8 @@ public:
         dir = folder() / "sprites";
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
-        {
-            std::ifstream cur(dir / "_current.txt");
-            int bad = 0;
-            if (cur >> bad) {
-                std::ofstream(dir / "_skip.txt", std::ios::app) << bad << "\n";
-                log::warn("Sprite export: object {} crashed last time, skipping it", bad);
-            }
-            std::ifstream sk(dir / "_skip.txt");
-            int id;
-            while (sk >> id) skip.insert(id);
-        }
+        recoverFromCrash(dir, skip);
+        s_markFile = dir / "_current.txt";
         auto tb = ObjectToolbox::sharedState();
         if (!tb) return false;
         for (auto const& [id, frame] : tb->m_allKeys) keys.emplace_back(id, frame);
@@ -374,6 +382,7 @@ public:
     void flushPage() {
         if (pending.empty()) return;
         int px = (int)(PAGE * PPU);
+        mark(-1, 100 + page); // rendering a page
         auto base = renderNode(baseRoot, PAGE, PAGE, px, px, { 0, 0, 0, 0 });
         auto detail = renderNode(detailRoot, PAGE, PAGE, px, px, { 0, 0, 0, 0 });
         auto save = [](CCImage* img, std::filesystem::path f) {
@@ -396,6 +405,7 @@ public:
         if (detailRoot) { detailRoot->release(); detailRoot = nullptr; }
         std::error_code ec;
         std::filesystem::remove(dir / "_current.txt", ec);
+        s_markFile.clear();
         if (note) {
             note->setString(fmt::format("Sprites exported: {} objects on {} pages", done, page));
             note->setIcon(NotificationIcon::Success);
@@ -413,25 +423,30 @@ public:
         for (int n = 0; n < 120 && next < keys.size(); n++, next++) {
             auto [id, frame] = keys[next];
             if (skip.contains(id)) { row(id, frame, -1, "skipped"); continue; }
-            { std::ofstream cur(dir / "_current.txt", std::ios::trunc); cur << id; }
-
+            
             auto obj = makeObject(id);
             if (!obj) { row(id, frame, -1, "null"); continue; }
             int type = (int)obj->m_objectType;
+            mark(id, 4);
             if (obj->m_colorSprite && !obj->m_colorSprite->getParent()) obj->addColorSpriteToSelf();
+            mark(id, 5);
             if (obj->m_glowSprite && obj->m_glowSprite->getParent()) obj->m_glowSprite->setVisible(false);
-            obj->setColor({ 255, 255, 255 });
-            obj->setOpacity(255);
+            // plain sprite setters: the GameObject overrides also update level state that does not exist here
+            obj->CCSprite::setColor({ 255, 255, 255 });
+            obj->CCSprite::setOpacity(255);
             auto detailSpr = obj->m_colorSprite && obj->m_colorSprite->getParent() == obj ? obj->m_colorSprite : nullptr;
             if (detailSpr) { detailSpr->setColor({ 255, 255, 255 }); detailSpr->setOpacity(255); }
 
             // measure at the origin, scale 1
+            mark(id, 6);
             auto holder = CCNode::create();
             holder->addChild(obj);
-            obj->setPosition({ 0, 0 });
+            obj->CCSprite::setPosition({ 0, 0 });
+            mark(id, 7);
             CCRect box;
             bool any = false;
             visualBounds(obj, obj->m_glowSprite, box, any);
+            mark(id, 8);
             if (!any || box.size.width < 0.25f || box.size.height < 0.25f) {
                 obj->removeFromParent();
                 row(id, frame, type, "empty");
@@ -458,9 +473,10 @@ public:
             CCPoint pos = { left - box.origin.x * s, bottom - box.origin.y * s };
 
             obj->removeFromParent();
-            obj->setScale(s);
-            obj->setPosition(pos);
+            obj->CCSprite::setScale(s);
+            obj->CCSprite::setPosition(pos);
             baseRoot->addChild(obj);
+            mark(id, 9);
 
             int detailZ = 0;
             if (detailSpr) {
@@ -483,6 +499,7 @@ public:
             float ax = (pos.x - (left - PAD)) * PPU, ay = (pos.y - (bottom - PAD)) * PPU;
             int baseCol = obj->m_baseColor ? obj->m_baseColor->m_defaultColorID : 0;
             int detailCol = obj->m_detailColor ? obj->m_detailColor->m_defaultColorID : 0;
+            mark(id, 10);
             pending += fmt::format("{},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},{},{},{},{},{},{},{},ok\n", id, frame, type, page,
                 (int)std::round(sx * PPU), (int)std::round(sy * PPU), (int)std::round(w * PPU), (int)std::round(h * PPU), ax, ay, s,
                 detailSpr ? 1 : 0, detailZ, baseCol, detailCol, (int)obj->m_defaultZLayer, obj->m_defaultZOrder,
