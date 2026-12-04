@@ -8,7 +8,7 @@
   },
   "id": "jayden.random-level-generator",
   "name": "Random Level Generator",
-  "version": "v1.0.0",
+  "version": "v1.1.0",
   "developer": "Jayden",
   "description": "Generate random, bot-verified levels right inside GD and play them instantly.",
   "resources": {
@@ -524,6 +524,16 @@
       "name": "Reuse one level slot",
       "default": true,
       "description": "Overwrite a single generated level in My Levels instead of adding a new one every time. Use <cg>Keep</c> on a level you like to save a copy."
+    },
+    "t-study": {
+      "type": "title",
+      "name": "Study mode"
+    },
+    "study-mode": {
+      "type": "bool",
+      "name": "Record levels for study",
+      "default": false,
+      "description": "Saves every level you play (all objects) and every attempt (your position each physics tick, clicks, deaths) to the study folder. Open it from the generator window with <cy>Study files</c>."
     }
   }
 }

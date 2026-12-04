@@ -1,8 +1,11 @@
 #include "GeneratorPopup.hpp"
 #include "RandomLevel.hpp"
+#include "Study.hpp"
 
 #include <Geode/binding/ButtonSprite.hpp>
 #include <Geode/ui/GeodeUI.hpp>
+#include <Geode/utils/file.hpp>
+#include <asp/fs/std.hpp>
 
 using namespace geode::prelude;
 
@@ -65,6 +68,16 @@ bool GeneratorPopup::init() {
         openSettingsPopup(Mod::get());
     });
     menu->addChildAtPosition(setBtn, Anchor::Bottom, ccp(110, 35));
+
+    auto studySpr = ButtonSprite::create("Study files", "bigFont.fnt", "GJ_button_05.png");
+    studySpr->setScale(0.45f);
+    auto studyBtn = CCMenuItemExt::createSpriteExtra(studySpr, [](auto) {
+        auto dir = study::folder();
+        if (!utils::file::openFolder(asp::fs::Path::fromStdPath(dir))) {
+            FLAlertLayer::create("Study files", dir.string(), "OK")->show();
+        }
+    });
+    menu->addChildAtPosition(studyBtn, Anchor::TopRight, ccp(-45, -18));
 
     return true;
 }
