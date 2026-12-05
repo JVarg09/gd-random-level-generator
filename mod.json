@@ -8,7 +8,7 @@
   },
   "id": "jayden.random-level-generator",
   "name": "Random Level Generator",
-  "version": "v2.3.5",
+  "version": "v2.3.6",
   "developer": "Jayden",
   "description": "Generate random, bot-verified levels right inside GD and play them instantly.",
   "resources": {

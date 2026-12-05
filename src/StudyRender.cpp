@@ -17,7 +17,6 @@
 
 #include <fstream>
 #include <set>
-#include <thread>
 
 using namespace geode::prelude;
 
@@ -43,13 +42,6 @@ CCImage* renderNode(CCNode* node, float wPts, float hPts, int pxW, int pxH, ccCo
     return rt->newCCImage(true);
 }
 
-[[maybe_unused]] void saveInBackground(CCImage* img, std::filesystem::path file) {
-    if (!img) return;
-    std::thread([img, file] {
-        img->saveToFile(file.string().c_str(), true);
-        img->release();
-    }).detach();
-}
 
 
 // Objects made with createWithKey outside a level are missing the per-ID setup the level loader gives them
@@ -397,7 +389,10 @@ public:
         auto detail = renderNode(detailRoot, PAGE, PAGE, px, px, { 0, 0, 0, 0 });
         auto save = [](CCImage* img, std::filesystem::path f) {
             if (!img) return;
-            std::thread([img, f] { img->saveToFile(f.string().c_str(), false); img->release(); }).detach();
+            // saved on the main thread: cocos' file helpers are not thread-safe, and saving in the background
+            // corrupted the game's memory while the next level was loading
+            img->saveToFile(f.string().c_str(), false);
+            img->release();
         };
         save(base, dir / fmt::format("base_{:02}.png", page));
         save(detail, dir / fmt::format("detail_{:02}.png", page));
@@ -617,7 +612,10 @@ struct LiveCapture {
         auto detail = renderNode(detailRoot, PAGE, PAGE, px, px, { 0, 0, 0, 0 });
         auto save = [](CCImage* img, std::filesystem::path f) {
             if (!img) return;
-            std::thread([img, f] { img->saveToFile(f.string().c_str(), false); img->release(); }).detach();
+            // saved on the main thread: cocos' file helpers are not thread-safe, and saving in the background
+            // corrupted the game's memory while the next level was loading
+            img->saveToFile(f.string().c_str(), false);
+            img->release();
         };
         save(base, dir / fmt::format("base_{:02}.png", page));
         save(detail, dir / fmt::format("detail_{:02}.png", page));
