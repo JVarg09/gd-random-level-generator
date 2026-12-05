@@ -575,7 +575,7 @@ struct LiveCapture {
         if (!exists) {
             std::ofstream(dir / "sprites.csv", std::ios::binary)
                 << "id,frame,type,page,x,y,w,h,ax,ay,scale,has_detail,detail_z,base_color,detail_color,z_layer,z_order,"
-                   "color_zlayer_related,high_detail,status,offset_x,offset_y,object_black,detail_black\n";
+                   "color_zlayer_related,high_detail,status,offset_x,offset_y,object_black,detail_black,flip_x,flip_y\n";
         }
         newPage();
     }
@@ -633,11 +633,29 @@ struct LiveCapture {
     }
 
     // returns false when the page is full (the caller flushes and retries)
-    bool capture(GameObject* obj) {
+    // mirrored: the object is flipped. Its pieces are then measured with only its position, rotation and scale size
+    // removed, so the stamp is the flipped look exactly as the game shows it (whether the game flips the sprites or
+    // the node), and the csv says so; the renderer flips it back.
+    bool capture(GameObject* obj, bool mirrored = false) {
         auto objColor = obj->getColor();
         auto detail = obj->m_colorSprite;
         auto detailColor = detail ? detail->getColor() : ccColor3B{ 255, 255, 255 };
         auto toObject = CCAffineTransformInvert(obj->nodeToWorldTransform());
+        bool flipX = false, flipY = false;
+        if (mirrored) {
+            flipX = obj->isFlipX() || obj->getScaleX() < 0.f;
+            flipY = obj->isFlipY() || obj->getScaleY() < 0.f;
+            auto ref = CCNode::create();
+            ref->setContentSize(obj->getContentSize());
+            ref->setAnchorPoint(obj->getAnchorPoint());
+            ref->setPosition(obj->getPosition());
+            ref->setRotation(obj->getRotation());
+            ref->setScaleX(std::abs(obj->getScaleX()));
+            ref->setScaleY(std::abs(obj->getScaleY()));
+            auto world = obj->getParent() ? CCAffineTransformConcat(ref->nodeToParentTransform(), obj->getParent()->nodeToWorldTransform())
+                                          : ref->nodeToParentTransform();
+            toObject = CCAffineTransformInvert(world);
+        }
 
         auto baseNode = CCNode::create();
         auto detailNode = CCNode::create();
@@ -696,22 +714,23 @@ struct LiveCapture {
         float ax = (origin.x + ap.x * s - (left - PAD)) * PPU, ay = (origin.y + ap.y * s - (bottom - PAD)) * PPU;
         int baseCol = obj->m_baseColor ? (obj->m_baseColor->m_colorID ? obj->m_baseColor->m_colorID : obj->m_baseColor->m_defaultColorID) : 0;
         int detailCol = obj->m_detailColor ? (obj->m_detailColor->m_colorID ? obj->m_detailColor->m_colorID : obj->m_detailColor->m_defaultColorID) : 0;
-        pending += fmt::format("{},live,{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},-1,{},{},{},{},{},{},ok,{:.3f},{:.3f},{},{}\n",
+        pending += fmt::format("{},live,{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},-1,{},{},{},{},{},{},ok,{:.3f},{:.3f},{},{},{},{}\n",
             obj->m_objectID, (int)obj->m_objectType, page,
             (int)std::round(sx * PPU), (int)std::round(sy * PPU), (int)std::round(w * PPU), (int)std::round(h * PPU), ax, ay, s,
             detailPieces.empty() ? 0 : 1, baseCol, detailCol, (int)obj->m_defaultZLayer, obj->m_defaultZOrder,
             obj->m_colorZLayerRelated ? 1 : 0, obj->m_isHighDetail ? 1 : 0, obj->m_positionXOffset, obj->m_positionYOffset,
-            obj->m_isObjectBlack ? 1 : 0, obj->m_isColorSpriteBlack ? 1 : 0);
+            obj->m_isObjectBlack ? 1 : 0, obj->m_isColorSpriteBlack ? 1 : 0, flipX ? 1 : 0, flipY ? 1 : 0);
         captured.insert(obj->m_objectID);
         return true;
     }
 
+    // any copy works except flipped ones: pieces are measured relative to the object's own transform, so its
+    // rotation and scale cancel out, but a flip is done on the sprites themselves and would be baked in
     static bool plain(GameObject* obj) {
-        return obj->getRotation() == 0.f && obj->getScaleX() == 1.f && obj->getScaleY() == 1.f && !obj->isFlipX() &&
-            !obj->isFlipY() && !obj->m_isHide;
+        return !obj->isFlipX() && !obj->isFlipY() && !obj->m_isHide && obj->getScaleX() > 0.f && obj->getScaleY() > 0.f;
     }
 
-    // when a level loads: one untransformed copy of every object type in it (no need to play the level)
+    // when a level loads: one copy of every object type in it (no need to play the level)
     void captureLevel(PlayLayer* pl) {
         if (!pl->m_objects) return;
         open();
@@ -719,6 +738,13 @@ struct LiveCapture {
         for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
             if (!obj || captured.contains(obj->m_objectID) || !plain(obj)) continue;
             if (!capture(obj)) { flush(); capture(obj); }
+            n++;
+        }
+        // types that only appear flipped: copy a flipped one as it looks, marked as flipped
+        for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
+            if (!obj || captured.contains(obj->m_objectID) || obj->m_isHide) continue;
+            if (obj->getScaleX() == 0.f || obj->getScaleY() == 0.f) continue;
+            if (!capture(obj, true)) { flush(); capture(obj, true); }
             n++;
         }
         flush();

@@ -27,7 +27,7 @@ from PIL import Image, ImageDraw
 
 class Stamp:
     __slots__ = ("id", "frame", "page", "x", "y", "w", "h", "ax", "ay", "scale", "has_detail", "detail_z",
-                 "base_color", "detail_color", "z_layer", "z_order", "editor_only", "off_x", "off_y", "folder", "live")
+                 "base_color", "detail_color", "z_layer", "z_order", "editor_only", "off_x", "off_y", "folder", "live", "flip_x", "flip_y")
 
 
 class Sprites:
@@ -57,6 +57,8 @@ class Sprites:
                     s.editor_only = s.frame.startswith("edit_") or bool(prev and prev.editor_only)
                     # some objects are drawn shifted from their level position (e.g. spike strips sit on their base)
                     s.off_x, s.off_y = float(r.get("offset_x") or 0), float(r.get("offset_y") or 0)
+                    # stamps copied from a flipped object hold the flipped look; drawing flips them back
+                    s.flip_x, s.flip_y = r.get("flip_x") == "1", r.get("flip_y") == "1"
                     self.stamps[s.id] = s
         self.cache = {}
 
@@ -543,6 +545,10 @@ def main():
         for zl, zo, i, oid, o, s, cols, (dx_, dy_) in near:
             ox, oy = fnum(o, "2"), fnum(o, "3")
             rot, sx, sy = object_transform(o)
+            if s.flip_x:
+                sx = -sx
+            if s.flip_y:
+                sy = -sy
             layers = [("base", "41", "43")]
             if spr.has_detail(s):
                 d = ("detail", "42", "44")
