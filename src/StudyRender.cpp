@@ -366,7 +366,7 @@ public:
         // ax, ay: where the object's position lies inside the stamp, in pixels from the stamp's left / bottom edge
         // scale: 1 unless the object was shrunk to fit; pixels per unit = 4 * scale
         csv << "id,frame,type,page,x,y,w,h,ax,ay,scale,has_detail,detail_z,base_color,detail_color,z_layer,z_order,"
-               "color_zlayer_related,high_detail,status\n";
+               "color_zlayer_related,high_detail,status,offset_x,offset_y\n";
         newPage();
         note = Notification::create(fmt::format("Exporting sprites: 0 / {}", keys.size()), NotificationIcon::Loading, 0.f);
         note->retain();
@@ -422,7 +422,7 @@ public:
     }
 
     void row(int id, std::string const& frame, int type, std::string_view status) {
-        pending += fmt::format("{},{},{},-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{}\n", id, frame, type, status);
+        pending += fmt::format("{},{},{},-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},0,0\n", id, frame, type, status);
     }
 
     void step(float) {
@@ -522,10 +522,10 @@ public:
             int detailCol = obj->m_detailColor ? obj->m_detailColor->m_defaultColorID : 0;
             if (detailSpr == madeDetail && madeDetail) detailCol = -1; // detail added by us: default unknown
             mark(id, 10);
-            pending += fmt::format("{},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},{},{},{},{},{},{},{},ok\n", id, frame, type, page,
+            pending += fmt::format("{},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},{},{},{},{},{},{},{},ok,{:.3f},{:.3f}\n", id, frame, type, page,
                 (int)std::round(sx * PPU), (int)std::round(sy * PPU), (int)std::round(w * PPU), (int)std::round(h * PPU), ax, ay, s,
                 detailSpr ? 1 : 0, detailZ, baseCol, detailCol, (int)obj->m_defaultZLayer, obj->m_defaultZOrder,
-                obj->m_colorZLayerRelated ? 1 : 0, obj->m_isHighDetail ? 1 : 0);
+                obj->m_colorZLayerRelated ? 1 : 0, obj->m_isHighDetail ? 1 : 0, obj->m_positionXOffset, obj->m_positionYOffset);
             done++;
         }
         if (note) note->setString(fmt::format("Exporting sprites: {} / {}", next, keys.size()));
@@ -539,10 +539,217 @@ bool snapshotsOn() {
     return enabled() && Mod::get()->getSettingValue<bool>("snapshots");
 }
 
+
+// ---------------------------------------------------------------- live sprites
+// Sprites copied from objects exactly as a running level shows them: every piece (main sprite, colour sprite,
+// extra children the game adds when it loads a level) is cloned with its real frame and placement. Pieces that follow
+// the object's base colour go to base_XX.png, pieces that follow its detail colour to detail_XX.png (both white, to be
+// tinted), and pieces with a colour of their own (e.g. black filler children) are drawn in that colour on the base sheet.
+// Same sheet / csv layout as the sprite export, in study/live_sprites.
+
+bool sameColor(ccColor3B a, ccColor3B b) { return a.r == b.r && a.g == b.g && a.b == b.b; }
+
+struct LiveCapture {
+    std::filesystem::path dir;
+    std::set<int> captured;
+    CCNode* baseRoot = nullptr;
+    CCNode* detailRoot = nullptr;
+    float shelfX = 0, shelfY = 0, shelfH = 0;
+    std::string pending;
+    int page = 0;
+    bool ready = false;
+
+    void open() {
+        if (ready) return;
+        ready = true;
+        dir = folder() / "live_sprites";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        bool exists = std::filesystem::exists(dir / "sprites.csv");
+        // continue after earlier sessions: skip ids already captured, number new pages after the old ones
+        if (exists) {
+            std::ifstream in(dir / "sprites.csv");
+            std::string line;
+            std::getline(in, line);
+            while (std::getline(in, line)) {
+                int id = std::atoi(line.c_str());
+                auto c = line.find(',', line.find(',', line.find(',') + 1) + 1);
+                if (c != std::string::npos) page = std::max(page, std::atoi(line.c_str() + c + 1) + 1);
+                captured.insert(id);
+            }
+        }
+        if (!exists) {
+            std::ofstream(dir / "sprites.csv", std::ios::binary)
+                << "id,frame,type,page,x,y,w,h,ax,ay,scale,has_detail,detail_z,base_color,detail_color,z_layer,z_order,"
+                   "color_zlayer_related,high_detail,status,offset_x,offset_y\n";
+        }
+        newPage();
+    }
+
+    void newPage() {
+        if (baseRoot) baseRoot->release();
+        if (detailRoot) detailRoot->release();
+        baseRoot = CCNode::create(); baseRoot->retain();
+        detailRoot = CCNode::create(); detailRoot->retain();
+        shelfX = shelfY = shelfH = 0;
+        pending.clear();
+    }
+
+    void flush() {
+        if (!ready || pending.empty()) return;
+        int px = (int)(PAGE * PPU);
+        auto base = renderNode(baseRoot, PAGE, PAGE, px, px, { 0, 0, 0, 0 });
+        auto detail = renderNode(detailRoot, PAGE, PAGE, px, px, { 0, 0, 0, 0 });
+        auto save = [](CCImage* img, std::filesystem::path f) {
+            if (!img) return;
+            std::thread([img, f] { img->saveToFile(f.string().c_str(), false); img->release(); }).detach();
+        };
+        save(base, dir / fmt::format("base_{:02}.png", page));
+        save(detail, dir / fmt::format("detail_{:02}.png", page));
+        std::ofstream(dir / "sprites.csv", std::ios::binary | std::ios::app) << pending;
+        page++;
+        newPage();
+    }
+
+    // one cloned piece: same frame, same placement relative to the object's own content space
+    static CCSprite* clonePiece(CCSprite* sp, CCAffineTransform const& toObject) {
+        auto frame = sp->displayFrame();
+        if (!frame) return nullptr;
+        auto c = CCSprite::createWithSpriteFrame(frame);
+        if (!c) return nullptr;
+        c->setFlipX(sp->isFlipX());
+        c->setFlipY(sp->isFlipY());
+        c->setAnchorPoint({ 0, 0 });
+        c->setPosition({ 0, 0 });
+        c->setBlendFunc(sp->getBlendFunc());
+        auto t = CCAffineTransformConcat(sp->nodeToWorldTransform(), toObject);
+        c->setAdditionalTransform(t);
+        return c;
+    }
+
+    // collects the visible sprite pieces under `n` (n included), skipping `skip` subtrees
+    static void pieces(CCNode* n, std::vector<CCSprite*> const& skip, std::vector<CCSprite*>& out, bool root = true) {
+        // the object itself may be hidden while it is off screen; its pieces' own visibility still counts
+        if (!n || (!root && !n->isVisible())) return;
+        for (auto s : skip) if (n == s) return;
+        if (auto sp = typeinfo_cast<CCSprite*>(n)) out.push_back(sp);
+        if (auto ch = n->getChildren()) for (auto c : CCArrayExt<CCNode*>(ch)) pieces(c, skip, out, false);
+    }
+
+    // returns false when the page is full (the caller flushes and retries)
+    bool capture(GameObject* obj) {
+        auto objColor = obj->getColor();
+        auto detail = obj->m_colorSprite;
+        auto detailColor = detail ? detail->getColor() : ccColor3B{ 255, 255, 255 };
+        auto toObject = CCAffineTransformInvert(obj->nodeToWorldTransform());
+
+        auto baseNode = CCNode::create();
+        auto detailNode = CCNode::create();
+        std::vector<CCSprite*> basePieces, detailPieces;
+        std::vector<CCSprite*> skip = { obj->m_glowSprite };
+        if (detail) skip.push_back(detail);
+        pieces(obj, skip, basePieces);
+        if (detail) pieces(detail, { obj->m_glowSprite }, detailPieces);
+        if (basePieces.empty() && detailPieces.empty()) { captured.insert(obj->m_objectID); return true; }
+
+        CCRect box; bool any = false;
+        auto addTo = [&](CCNode* parent, CCSprite* sp, ccColor3B follow, bool isRoot) {
+            auto c = clonePiece(sp, toObject);
+            if (!c) return;
+            auto col = sp->getColor();
+            // pieces that do not follow the layer's colour keep their own (e.g. black filler); white pieces follow
+            bool follows = isRoot || sameColor(col, follow) || sameColor(col, { 255, 255, 255 });
+            c->setColor(follows ? ccColor3B{ 255, 255, 255 } : col);
+            c->setOpacity(isRoot ? 255 : sp->getOpacity());
+            parent->addChild(c, sp->getZOrder());
+            auto cs = c->getContentSize();
+            auto r = CCRectApplyAffineTransform(CCRect(0, 0, cs.width, cs.height), c->nodeToParentTransform());
+            if (!any) { box = r; any = true; }
+            else {
+                float x0 = std::min(box.getMinX(), r.getMinX()), y0 = std::min(box.getMinY(), r.getMinY());
+                float x1 = std::max(box.getMaxX(), r.getMaxX()), y1 = std::max(box.getMaxY(), r.getMaxY());
+                box = CCRect(x0, y0, x1 - x0, y1 - y0);
+            }
+        };
+        for (auto sp : basePieces) addTo(baseNode, sp, objColor, sp == obj);
+        for (auto sp : detailPieces) addTo(detailNode, sp, detailColor, sp == detail);
+        if (!any || box.size.width < 0.25f || box.size.height < 0.25f) { captured.insert(obj->m_objectID); return true; }
+
+        float big = std::max(box.size.width, box.size.height);
+        float s = big > MAX_STAMP ? MAX_STAMP / big : 1.f;
+        float w = box.size.width * s + 2 * PAD, h = box.size.height * s + 2 * PAD;
+        if (shelfX + w > PAGE) { shelfX = 0; shelfY += shelfH; shelfH = 0; }
+        if (shelfY + h > PAGE) return false;
+        float sx = shelfX, sy = shelfY;
+        shelfX += w;
+        shelfH = std::max(shelfH, h);
+
+        float left = sx + PAD, bottom = PAGE - (sy + h) + PAD;
+        // the nodes hold the object's content space; place it so the box lands in the slot
+        CCPoint origin = { left - box.origin.x * s, bottom - box.origin.y * s };
+        for (auto n : { baseNode, detailNode }) {
+            n->setAnchorPoint({ 0, 0 });
+            n->setScale(s);
+            n->setPosition(origin);
+        }
+        baseRoot->addChild(baseNode);
+        detailRoot->addChild(detailNode);
+
+        // the object's position is the anchor point of its content space
+        auto ap = obj->getAnchorPointInPoints();
+        float ax = (origin.x + ap.x * s - (left - PAD)) * PPU, ay = (origin.y + ap.y * s - (bottom - PAD)) * PPU;
+        int baseCol = obj->m_baseColor ? (obj->m_baseColor->m_colorID ? obj->m_baseColor->m_colorID : obj->m_baseColor->m_defaultColorID) : 0;
+        int detailCol = obj->m_detailColor ? (obj->m_detailColor->m_colorID ? obj->m_detailColor->m_colorID : obj->m_detailColor->m_defaultColorID) : 0;
+        pending += fmt::format("{},live,{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},-1,{},{},{},{},{},{},ok,{:.3f},{:.3f}\n",
+            obj->m_objectID, (int)obj->m_objectType, page,
+            (int)std::round(sx * PPU), (int)std::round(sy * PPU), (int)std::round(w * PPU), (int)std::round(h * PPU), ax, ay, s,
+            detailPieces.empty() ? 0 : 1, baseCol, detailCol, (int)obj->m_defaultZLayer, obj->m_defaultZOrder,
+            obj->m_colorZLayerRelated ? 1 : 0, obj->m_isHighDetail ? 1 : 0, obj->m_positionXOffset, obj->m_positionYOffset);
+        captured.insert(obj->m_objectID);
+        return true;
+    }
+
+    static bool plain(GameObject* obj) {
+        return obj->getRotation() == 0.f && obj->getScaleX() == 1.f && obj->getScaleY() == 1.f && !obj->isFlipX() &&
+            !obj->isFlipY() && !obj->m_isHide;
+    }
+
+    // when a level loads: one untransformed copy of every object type in it (no need to play the level)
+    void captureLevel(PlayLayer* pl) {
+        if (!pl->m_objects) return;
+        open();
+        int n = 0;
+        for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
+            if (!obj || captured.contains(obj->m_objectID) || !plain(obj)) continue;
+            if (!capture(obj)) { flush(); capture(obj); }
+            n++;
+        }
+        flush();
+        log::info("Live sprites: copied {} object types from this level", n);
+    }
+
+    // while playing: object types that only appear rotated / flipped were skipped at load; copy what is on screen
+    void scan(PlayLayer* pl) {
+        if (!pl->m_objects) return;
+        open();
+        int budget = 40;
+        for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
+            if (!obj || captured.contains(obj->m_objectID)) continue;
+            if (!obj->getParent() || !obj->isVisible() || !plain(obj)) continue;
+            if (!capture(obj)) { flush(); capture(obj); }
+            if (--budget <= 0) break;
+        }
+    }
+};
+LiveCapture s_live;
+
 } // namespace
 
 void buildAtlas() { AtlasJob::start(); }
 void exportSprites() { StampJob::start(); }
+void captureLevelSprites(PlayLayer* pl) {
+    if (Mod::get()->getSettingValue<bool>("live-sprites")) s_live.captureLevel(pl);
+}
 
 } // namespace study
 
@@ -638,5 +845,27 @@ class $modify(SnapshotPlayLayer, PlayLayer) {
         f->csv.flush();
         f->count++;
         f->nextX = px + (float)Mod::get()->getSettingValue<int64_t>("snapshot-every");
+    }
+};
+
+// copies the look of every object type a level uses while you play it (study mode)
+class $modify(LiveSpritePlayLayer, PlayLayer) {
+    struct Fields { int frame = 0; };
+
+    void postUpdate(float dt) {
+        PlayLayer::postUpdate(dt);
+        if (!study::enabled() || !Mod::get()->getSettingValue<bool>("live-sprites")) return;
+        if (++m_fields->frame % 10) return;
+        study::s_live.scan(this);
+    }
+
+    void levelComplete() {
+        study::s_live.flush();
+        PlayLayer::levelComplete();
+    }
+
+    void onQuit() {
+        study::s_live.flush();
+        PlayLayer::onQuit();
     }
 };

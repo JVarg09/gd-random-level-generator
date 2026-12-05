@@ -27,40 +27,65 @@ from PIL import Image, ImageDraw
 
 class Stamp:
     __slots__ = ("id", "frame", "page", "x", "y", "w", "h", "ax", "ay", "scale", "has_detail", "detail_z",
-                 "base_color", "detail_color", "z_layer", "z_order", "editor_only")
+                 "base_color", "detail_color", "z_layer", "z_order", "editor_only", "off_x", "off_y", "folder", "live")
 
 
 class Sprites:
-    def __init__(self, folder):
-        self.folder = folder
+    """Stamps from one or more sprite folders (the "Export sprites" output, then study/live_sprites, which holds
+    objects copied from running levels and wins where both have the same id)."""
+
+    def __init__(self, *folders):
         self.stamps = {}
         self.pages = {}
-        with open(os.path.join(folder, "sprites.csv"), newline="") as f:
-            for r in csv.DictReader(f):
-                if r["status"] != "ok":
-                    continue
-                s = Stamp()
-                s.id = int(r["id"]); s.frame = r["frame"]; s.page = int(r["page"])
-                s.x, s.y, s.w, s.h = (int(r[k]) for k in ("x", "y", "w", "h"))
-                s.ax, s.ay, s.scale = float(r["ax"]), float(r["ay"]), float(r["scale"])
-                s.has_detail = r["has_detail"] == "1"; s.detail_z = int(r["detail_z"])
-                s.base_color, s.detail_color = int(r["base_color"]), int(r["detail_color"])
-                s.z_layer, s.z_order = int(r["z_layer"]), int(r["z_order"])
-                s.editor_only = s.frame.startswith("edit_")
-                self.stamps[s.id] = s
+        for folder in folders:
+            if not folder or not os.path.exists(os.path.join(folder, "sprites.csv")):
+                continue
+            with open(os.path.join(folder, "sprites.csv"), newline="") as f:
+                for r in csv.DictReader(f):
+                    if r.get("status") != "ok":
+                        continue
+                    s = Stamp()
+                    s.folder = folder
+                    s.id = int(r["id"]); s.frame = r["frame"]; s.page = int(r["page"])
+                    s.x, s.y, s.w, s.h = (int(r[k]) for k in ("x", "y", "w", "h"))
+                    s.ax, s.ay, s.scale = float(r["ax"]), float(r["ay"]), float(r["scale"])
+                    s.has_detail = r["has_detail"] == "1"; s.detail_z = int(r["detail_z"])
+                    s.base_color, s.detail_color = int(r["base_color"]), int(r["detail_color"])
+                    s.z_layer, s.z_order = int(r["z_layer"]), int(r["z_order"])
+                    s.live = s.frame == "live"
+                    prev = self.stamps.get(s.id)
+                    s.editor_only = s.frame.startswith("edit_") or bool(prev and prev.editor_only)
+                    # some objects are drawn shifted from their level position (e.g. spike strips sit on their base)
+                    s.off_x, s.off_y = float(r.get("offset_x") or 0), float(r.get("offset_y") or 0)
+                    self.stamps[s.id] = s
         self.cache = {}
 
-    def page(self, layer, n):
-        key = (layer, n)
+    def page(self, s, layer):
+        key = (s.folder, layer, s.page)
         if key not in self.pages:
-            img = Image.open(os.path.join(self.folder, f"{layer}_{n:02}.png")).convert("RGBA")
-            self.pages[key] = img
+            self.pages[key] = Image.open(os.path.join(s.folder, f"{layer}_{s.page:02}.png")).convert("RGBA")
         return self.pages[key]
+
+    def has_detail(self, s):
+        """The mod adds "<name>_color_001.png" for every object; when that frame does not exist the game hands back
+        its magenta / black missing-texture checkerboard, which is not a real detail layer."""
+        if not s.has_detail:
+            return False
+        key = (s.id, "ok")
+        if key not in self.cache:
+            a = np.asarray(self.crop(s, "detail"))
+            opaque = a[..., 3] > 200
+            magenta = opaque & (a[..., 0] > 200) & (a[..., 1] < 60) & (a[..., 2] > 200)
+            black = opaque & (a[..., :3].max(axis=2) < 40)
+            n = max(1, int(opaque.sum()))
+            fake = magenta.sum() > 0.2 * n and black.sum() > 0.2 * n
+            self.cache[key] = bool(opaque.any()) and not fake
+        return self.cache[key]
 
     def crop(self, s, layer):
         key = (s.id, layer)
         if key not in self.cache:
-            self.cache[key] = self.page(layer, s.page).crop((s.x, s.y, s.x + s.w, s.y + s.h))
+            self.cache[key] = self.page(s, layer).crop((s.x, s.y, s.x + s.w, s.y + s.h))
         return self.cache[key]
 
 # ------------------------------------------------------------------ level file
@@ -202,7 +227,7 @@ class ColorTimeline:
             oid = int(fnum(o, "1"))
             if oid != 899 and oid not in LEGACY_TRIGGERS:
                 continue
-            target = int(fnum(o, "23", 1)) if oid == 899 else LEGACY_TRIGGERS[oid]
+            target = int(fnum(o, "23", 0)) or (1 if oid == 899 else LEGACY_TRIGGERS[oid])
             if target <= 0:
                 continue
             c = Channel((int(fnum(o, "7", 255)), int(fnum(o, "8", 255)), int(fnum(o, "9", 255))))
@@ -262,6 +287,12 @@ class ColorTimeline:
             t = self.clock.t(x)
             c, rgb, op = self.channel(cid, t)
             blend = bool(c and c.blend)
+            if c is None and cid == 1007:
+                # LBG ("lighter background") follows the background: same hue, full brightness
+                # (approximation; recorded colours from study mode replace it where available)
+                bg, _, _ = self.resolve(x, 1000, depth + 1)
+                h, sat, v = colorsys.rgb_to_hsv(*(q / 255 for q in bg))
+                rgb = tuple(round(q * 255) for q in colorsys.hsv_to_rgb(h, sat * 0.9, 1.0))
             if c is None and cid == 1012:
                 p = DEFAULTS[1005]
                 rgb = tuple(int(v + (255 - v) * 0.5) for v in p)
@@ -276,6 +307,38 @@ class ColorTimeline:
             self.cache[key] = r
         return r
 
+
+
+class LiveColors:
+    """Channel colours recorded while the level was played (colors_*.csv from study mode): exact, including fades,
+    pulses and derived channels such as LBG. Falls back to the trigger timeline where nothing was recorded."""
+
+    def __init__(self, folder, timeline):
+        import glob
+        self.tl = timeline
+        self.data = {}
+        for path in sorted(glob.glob(os.path.join(folder, "colors_*.csv"))):
+            with open(path, newline="") as f:
+                for r in csv.DictReader(f):
+                    try:
+                        cid, x = int(r["channel"]), float(r["x"])
+                        self.data.setdefault(cid, []).append((x, (int(r["r"]), int(r["g"]), int(r["b"])), float(r["opacity"])))
+                    except (KeyError, ValueError):
+                        continue
+        for cid in self.data:
+            self.data[cid].sort(key=lambda t: t[0])
+        self.xs = {cid: [t[0] for t in v] for cid, v in self.data.items()}
+
+    def __bool__(self):
+        return bool(self.data)
+
+    def resolve(self, x, cid, depth=0):
+        rgb, op, blend = self.tl.resolve(x, cid, depth)
+        if cid in self.data:
+            i = bisect.bisect_right(self.xs[cid], x) - 1
+            if i >= 0:
+                _, rgb, op = self.data[cid][i]
+        return rgb, op, blend
 
 # ------------------------------------------------------------------ drawing
 
@@ -372,6 +435,7 @@ HITBOX_COLORS = {0: (0, 255, 90), 25: (0, 255, 90), 2: (255, 50, 50), 47: (255, 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--sprites", required=True)
+    ap.add_argument("--live", default=None, help="live_sprites folder (default: next to --sprites)")
     ap.add_argument("--level", required=True, help="level study folder (with level.txt)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--x0", type=float, default=None)
@@ -382,15 +446,27 @@ def main():
     ap.add_argument("--ymax", type=float, default=None)
     a = ap.parse_args()
 
-    spr = Sprites(a.sprites)
+    live_dir = a.live or os.path.join(os.path.dirname(os.path.abspath(a.sprites)), "live_sprites")
+    spr = Sprites(a.sprites, live_dir)
     meta, objects = read_level(a.level)
     colors = ColorTimeline(meta.get("settings", ""), objects)
+    live_colors = LiveColors(a.level, colors)
+    if live_colors:
+        colors = live_colors
     R = a.res
 
     hitboxes = []
     if a.hitboxes and os.path.exists(os.path.join(a.level, "hitboxes.csv")):
         with open(os.path.join(a.level, "hitboxes.csv"), newline="") as f:
             hitboxes = list(csv.DictReader(f))
+
+    # how the game set each object up when it loaded the level (objects.csv, written by study mode): the colour
+    # channels and layers it really uses. Without it, the defaults from the sprite export are used.
+    live = {}
+    if os.path.exists(os.path.join(a.level, "objects.csv")):
+        with open(os.path.join(a.level, "objects.csv"), newline="") as f:
+            for r in csv.DictReader(f):
+                live[int(r["index"])] = r
 
     # drawable objects with their draw order
     items, missing = [], set()
@@ -400,11 +476,29 @@ def main():
         if s is None:
             missing.add(oid)
             continue
-        if s.editor_only or o.get("135") == "1":
+        lv = live.get(i)
+        if s.editor_only or o.get("135") == "1" or (lv and (lv["hide"] == "1" or lv["invisible"] == "1")):
             continue
-        zl = int(fnum(o, "24", 0)) or s.z_layer or ZLAYER_DEFAULT
-        zo = int(fnum(o, "25", 0)) or s.z_order
-        items.append((zl, zo, i, oid, o, s))
+        if lv:
+            zl = int(lv["z_layer"]) or int(lv["default_z_layer"]) or ZLAYER_DEFAULT
+            zo = int(lv["z_order"]) or int(lv["default_z_order"])
+            cols = {"base": int(lv["base_id"]) or int(lv["base_default"]),
+                    "detail": int(lv["detail_id"]) or int(lv["detail_default"])}
+        else:
+            zl = int(fnum(o, "24", 0)) or s.z_layer or ZLAYER_DEFAULT
+            zo = int(fnum(o, "25", 0)) or s.z_order
+            cols = {"base": int(fnum(o, "21", 0)) or s.base_color or 1004,
+                    "detail": int(fnum(o, "22", 0)) or s.detail_color}
+        if lv and lv.get("draw_x"):
+            pos = (float(lv["draw_x"]), float(lv["draw_y"]))
+        else:
+            pos = (fnum(o, "2"), fnum(o, "3"))
+            if s.off_x or s.off_y:
+                rot, sx, sy = object_transform(o)
+                th = math.radians(rot)
+                dx, dy = s.off_x * (1 if sx >= 0 else -1), s.off_y * (1 if sy >= 0 else -1)
+                pos = (pos[0] + dx * math.cos(th) + dy * math.sin(th), pos[1] - dx * math.sin(th) + dy * math.cos(th))
+        items.append((zl, zo, i, oid, o, s, cols, pos))
     items.sort(key=lambda t: (t[0], t[1], t[2]))
     if missing:
         print("no sprite for ids:", sorted(missing), file=sys.stderr)
@@ -438,14 +532,14 @@ def main():
             cv.fill_rect(px0, gy, px1 + 1, H, gr)
             cv.fill_rect(px0, gy - R, px1 + 1, gy + R, ln)
 
-        for zl, zo, i, oid, o, s in near:
+        for zl, zo, i, oid, o, s, cols, (dx_, dy_) in near:
             ox, oy = fnum(o, "2"), fnum(o, "3")
             rot, sx, sy = object_transform(o)
-            layers = [("base", s.base_color, "21", "41", "43")]
-            if s.has_detail:
-                d = ("detail", s.detail_color, "22", "42", "44")
+            layers = [("base", "41", "43")]
+            if spr.has_detail(s):
+                d = ("detail", "42", "44")
                 layers = [d] + layers if s.detail_z < 0 else layers + [d]
-            for layer, defcol, ckey, hsvon, hsvkey in layers:
+            for layer, hsvon, hsvkey in layers:
                 key = (oid, layer, rot, sx, sy)
                 if key not in tcache:
                     tcache[key] = render_stamp(spr.crop(s, layer), s, rot, sx, sy, R)
@@ -453,11 +547,11 @@ def main():
                 if r is None:
                     continue
                 arr, ax, ay = r
-                cid = int(fnum(o, ckey, 0)) or defcol or 1004
+                cid = cols[layer] or 1011
                 rgb, op, add = colors.resolve(ox, cid)
                 if o.get(hsvon) == "1":
                     rgb = apply_hsv(rgb, parse_hsv(o.get(hsvkey)))
-                px, py = to_px(ox, oy)
+                px, py = to_px(dx_, dy_)
                 cv.blit(arr, px - ax, py - ay, rgb, op, add)
 
         img = cv.image()

@@ -7,12 +7,14 @@
 #include <Geode/binding/GJGameLevel.hpp>
 #include <Geode/binding/LevelSettingsObject.hpp>
 #include <Geode/binding/PlayerObject.hpp>
+#include <Geode/binding/GJEffectManager.hpp>
 #include <asp/fs/std.hpp>
 
 #include <chrono>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <set>
 
 #include "Study.hpp"
 #include "RandomLevel.hpp"
@@ -33,8 +35,9 @@ bool enabled() { return Mod::get()->getSettingValue<bool>("study-mode"); }
 namespace {
 struct Recorder {
     std::filesystem::path dir;
-    std::string ticks, events;
-    std::ofstream ticksFile, eventsFile;
+    std::string ticks, events, colors;
+    std::ofstream ticksFile, eventsFile, colorsFile;
+    std::vector<int> channels;   // colour channels sampled into colors_*.csv
     int attempt = 0;
     long tick = 0;
     bool active = false, holding = false, deadLogged = false;
@@ -43,13 +46,16 @@ struct Recorder {
         if (!active) return;
         if (ticksFile) { ticksFile << ticks; ticksFile.flush(); }
         if (eventsFile) { eventsFile << events; eventsFile.flush(); }
+        if (colorsFile) { colorsFile << colors; colorsFile.flush(); }
         ticks.clear();
         events.clear();
+        colors.clear();
     }
     void stop() {
         flush();
         ticksFile.close();
         eventsFile.close();
+        colorsFile.close();
         active = false;
     }
 };
@@ -96,7 +102,15 @@ void sample(GJBaseGameLayer* gl, PlayerObject* p) {
         gl->m_gameState.m_levelTime, p->m_position.x, p->m_position.y, p->m_yVelocity, modeOf(p),
         p->m_vehicleSize < 1.f ? 1 : 0, p->m_isUpsideDown ? 1 : 0, p->m_playerSpeed, p->m_isOnGround ? 1 : 0,
         R.holding ? 1 : 0, p->m_isDead ? 1 : 0, pr.size.width, pr.size.height);
-    if (R.ticks.size() > (1 << 20)) R.flush();
+    // the colour every used channel really has right now (every 15 ticks = 1/16 s), fades and derived colours included
+    if (R.tick % 15 == 0 && gl->m_effectManager) {
+        for (int cid : R.channels) {
+            auto c = gl->m_effectManager->activeColorForIndex(cid);
+            R.colors += fmt::format("{},{},{:.5f},{:.2f},{},{},{},{},{:.3f}\n", R.attempt, R.tick, gl->m_gameState.m_levelTime,
+                p->m_position.x, cid, c.r, c.g, c.b, gl->m_effectManager->activeOpacityForIndex(cid));
+        }
+    }
+    if (R.ticks.size() > (1 << 20) || R.colors.size() > (1 << 20)) R.flush();
 }
 
 void start(PlayLayer* pl) {
@@ -147,17 +161,54 @@ void start(PlayLayer* pl) {
         }
     }
 
+    // how the game itself set each object up when it loaded the level (same order as level.txt): the colour
+    // channels it really uses (a 0 id means "default"), draw layers and visibility. The level file leaves all
+    // defaults out, so this is the only reliable source for them.
+    {
+        std::ofstream f(R.dir / "objects.csv", std::ios::binary | std::ios::trunc);
+        f << "index,id,base_id,base_default,detail_id,detail_default,has_detail,custom_color_type,blend_base,blend_detail,"
+             "z_layer,default_z_layer,z_order,default_z_order,visible,hide,invisible,opacity,group_count,"
+             "draw_x,draw_y,offset_x,offset_y\n";
+        std::set<int> used;
+        for (int c = 1000; c <= 1013; c++) used.insert(c);
+        if (pl->m_objects) {
+            int i = 0;
+            for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
+                if (!obj) { i++; continue; }
+                auto bc = obj->m_baseColor;
+                for (auto sc : { obj->m_baseColor, obj->m_detailColor }) {
+                    if (!sc) continue;
+                    int id = sc->m_colorID ? sc->m_colorID : sc->m_defaultColorID;
+                    if (id > 0 && id < 1100) used.insert(id);
+                }
+                auto dc = obj->m_detailColor;
+                // draw_x / draw_y: where the sprite really sits; some objects are drawn offset from their level position
+                auto dp = obj->CCNode::getPosition();
+                f << fmt::format("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3f},{:.3f},{:.3f},{:.3f}\n", i++, obj->m_objectID,
+                    bc ? bc->m_colorID : -1, bc ? bc->m_defaultColorID : -1, dc ? dc->m_colorID : -1, dc ? dc->m_defaultColorID : -1,
+                    obj->m_colorSprite ? 1 : 0, obj->m_customColorType, obj->m_shouldBlendBase ? 1 : 0, obj->m_shouldBlendDetail ? 1 : 0,
+                    (int)obj->m_zLayer, (int)obj->m_defaultZLayer, obj->m_zOrder, obj->m_defaultZOrder,
+                    obj->isVisible() ? 1 : 0, obj->m_isHide ? 1 : 0, obj->m_isInvisible ? 1 : 0, (int)obj->getOpacity(), obj->m_groupCount,
+                    dp.x, dp.y, obj->m_positionXOffset, obj->m_positionYOffset);
+            }
+        }
+        R.channels.assign(used.begin(), used.end());
+    }
+
     auto stamp = timestamp();
     R.ticksFile.open(R.dir / fmt::format("ticks_{}.csv", stamp), std::ios::binary | std::ios::trunc);
     R.eventsFile.open(R.dir / fmt::format("events_{}.csv", stamp), std::ios::binary | std::ios::trunc);
     R.ticksFile << "attempt,tick,time,x,y,vy,mode,mini,upside,speed,ground,hold,dead,player_w,player_h\n";
     R.eventsFile << "attempt,tick,time,x,y,event,info\n";
+    R.colorsFile.open(R.dir / fmt::format("colors_{}.csv", stamp), std::ios::binary | std::ios::trunc);
+    R.colorsFile << "attempt,tick,time,x,channel,r,g,b,opacity\n";
     R.attempt = 0;
     R.tick = 0;
     R.holding = false;
     R.deadLogged = false;
     R.active = true;
     log::info("Study mode: recording to {}", R.dir.string());
+    captureLevelSprites(pl);
 }
 
 bool recording(GJBaseGameLayer* gl) {

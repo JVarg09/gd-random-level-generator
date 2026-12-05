@@ -8,7 +8,7 @@
   },
   "id": "jayden.random-level-generator",
   "name": "Random Level Generator",
-  "version": "v2.2.4",
+  "version": "v2.2.9",
   "developer": "Jayden",
   "description": "Generate random, bot-verified levels right inside GD and play them instantly.",
   "resources": {
@@ -396,6 +396,13 @@
       "name": "Record levels for study",
       "default": false,
       "description": "Saves every level you play (all objects) and every attempt (your position each physics tick, clicks, deaths) to the study folder. Open it from the generator window with <cy>Study files</c>."
+    },
+    "live-sprites": {
+      "type": "bool",
+      "name": "Copy object looks while playing",
+      "default": true,
+      "enable-if": "study-mode",
+      "description": "While recording, copies the exact look of every kind of object on screen (all the pieces the game adds when a level loads) to the <cg>live_sprites</c> folder, for drawing levels outside the game."
     },
     "snapshots": {
       "type": "bool",
