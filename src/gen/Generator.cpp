@@ -542,7 +542,7 @@ struct Gen {
     int maxStepUp() const { return std::max(1, (int)std::floor((jumpHeight() - 8) / U)); }
     int maxGap() const { return std::clamp((int)std::floor((jumpLen() - 20) / U), 1, 5); }
     void terrain(Build& b, int c, int h) { for (int r = 1; r <= h; r++) put(b, mk::block(c, r)); }
-    void spikesOn(Build& b, int c, int h, int n, bool small) { for (int k = 0; k < n; k++) put(b, small ? mk::sspike(c + k, h * U) : mk::spike(c + k, h * U)); }
+    void spikesOn(Build& b, int c, int h, int n, bool tiny) { for (int k = 0; k < n; k++) put(b, tiny ? mk::sspike(c + k, h * U) : mk::spike(c + k, h * U)); }
     int groupSize() {
         int maxN = std::clamp((int)std::floor((jumpLen() - 40) / U), 1, 3);
         if (d <= 2) maxN = std::min(maxN, 2);
