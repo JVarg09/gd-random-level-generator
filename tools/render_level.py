@@ -288,11 +288,11 @@ class ColorTimeline:
             c, rgb, op = self.channel(cid, t)
             blend = bool(c and c.blend)
             if c is None and cid == 1007:
-                # LBG ("lighter background") follows the background: same hue, full brightness
+                # LBG ("lighter background") follows the background: saturation -0.2, brightness +0.2 (fits recorded colours)
                 # (approximation; recorded colours from study mode replace it where available)
                 bg, _, _ = self.resolve(x, 1000, depth + 1)
                 h, sat, v = colorsys.rgb_to_hsv(*(q / 255 for q in bg))
-                rgb = tuple(round(q * 255) for q in colorsys.hsv_to_rgb(h, sat * 0.9, 1.0))
+                rgb = tuple(round(q * 255) for q in colorsys.hsv_to_rgb(h, max(0.0, sat - 0.2), min(1.0, v + 0.2)))
             if c is None and cid == 1012:
                 p = DEFAULTS[1005]
                 rgb = tuple(int(v + (255 - v) * 0.5) for v in p)
@@ -327,6 +327,8 @@ class LiveColors:
                         continue
         for cid in self.data:
             self.data[cid].sort(key=lambda t: t[0])
+        # recorded colours only cover the part of the level that was played
+        self.max_x = max((v[-1][0] for v in self.data.values()), default=-1.0)
         self.xs = {cid: [t[0] for t in v] for cid, v in self.data.items()}
 
     def __bool__(self):
@@ -334,7 +336,7 @@ class LiveColors:
 
     def resolve(self, x, cid, depth=0):
         rgb, op, blend = self.tl.resolve(x, cid, depth)
-        if cid in self.data:
+        if cid in self.data and x <= self.max_x + 30:
             i = bisect.bisect_right(self.xs[cid], x) - 1
             if i >= 0:
                 _, rgb, op = self.data[cid][i]
@@ -484,13 +486,19 @@ def main():
             zo = int(lv["z_order"]) or int(lv["default_z_order"])
             cols = {"base": int(lv["base_id"]) or int(lv["base_default"]),
                     "detail": int(lv["detail_id"]) or int(lv["detail_default"])}
+            # "black" objects: with no channel of their own the game draws that layer black
+            if lv.get("object_black") == "1" and int(lv["base_id"]) == 0:
+                cols["base"] = 1010
+            if lv.get("detail_black") == "1" and int(lv["detail_id"]) == 0:
+                cols["detail"] = 1010
         else:
             zl = int(fnum(o, "24", 0)) or s.z_layer or ZLAYER_DEFAULT
             zo = int(fnum(o, "25", 0)) or s.z_order
             cols = {"base": int(fnum(o, "21", 0)) or s.base_color or 1004,
                     "detail": int(fnum(o, "22", 0)) or s.detail_color}
         if lv and lv.get("draw_x"):
-            pos = (float(lv["draw_x"]), float(lv["draw_y"]))
+            # the game's object layer puts the ground at y = 90; level files put it at 0
+            pos = (float(lv["draw_x"]), float(lv["draw_y"]) - 90.0)
         else:
             pos = (fnum(o, "2"), fnum(o, "3"))
             if s.off_x or s.off_y:

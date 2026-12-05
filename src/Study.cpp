@@ -168,7 +168,7 @@ void start(PlayLayer* pl) {
         std::ofstream f(R.dir / "objects.csv", std::ios::binary | std::ios::trunc);
         f << "index,id,base_id,base_default,detail_id,detail_default,has_detail,custom_color_type,blend_base,blend_detail,"
              "z_layer,default_z_layer,z_order,default_z_order,visible,hide,invisible,opacity,group_count,"
-             "draw_x,draw_y,offset_x,offset_y\n";
+             "draw_x,draw_y,offset_x,offset_y,object_black,detail_black,active_main,active_detail\n";
         std::set<int> used;
         for (int c = 1000; c <= 1013; c++) used.insert(c);
         if (pl->m_objects) {
@@ -184,12 +184,13 @@ void start(PlayLayer* pl) {
                 auto dc = obj->m_detailColor;
                 // draw_x / draw_y: where the sprite really sits; some objects are drawn offset from their level position
                 auto dp = obj->CCNode::getPosition();
-                f << fmt::format("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3f},{:.3f},{:.3f},{:.3f}\n", i++, obj->m_objectID,
+                f << fmt::format("{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{:.3f},{:.3f},{:.3f},{:.3f},{},{},{},{}\n", i++, obj->m_objectID,
                     bc ? bc->m_colorID : -1, bc ? bc->m_defaultColorID : -1, dc ? dc->m_colorID : -1, dc ? dc->m_defaultColorID : -1,
                     obj->m_colorSprite ? 1 : 0, obj->m_customColorType, obj->m_shouldBlendBase ? 1 : 0, obj->m_shouldBlendDetail ? 1 : 0,
                     (int)obj->m_zLayer, (int)obj->m_defaultZLayer, obj->m_zOrder, obj->m_defaultZOrder,
                     obj->isVisible() ? 1 : 0, obj->m_isHide ? 1 : 0, obj->m_isInvisible ? 1 : 0, (int)obj->getOpacity(), obj->m_groupCount,
-                    dp.x, dp.y, obj->m_positionXOffset, obj->m_positionYOffset);
+                    dp.x, dp.y, obj->m_positionXOffset, obj->m_positionYOffset,
+                    obj->m_isObjectBlack ? 1 : 0, obj->m_isColorSpriteBlack ? 1 : 0, obj->m_activeMainColorID, obj->m_activeDetailColorID);
             }
         }
         R.channels.assign(used.begin(), used.end());

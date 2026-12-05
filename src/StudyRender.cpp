@@ -1,6 +1,6 @@
 // Study tools that produce pictures:
 //  - object atlas: every object ID from the editor toolbox, rendered with the game's own sprites on labelled sheets
-//  - level snapshots: screenshots of the level while you play it, with the numbers needed to map pixels to level units
+//  - sprite export / live sprites: every object's pieces on transparent sheets, for drawing levels outside the game
 #include "Study.hpp"
 
 #include <Geode/Geode.hpp>
@@ -39,7 +39,7 @@ CCImage* renderNode(CCNode* node, float wPts, float hPts, int pxW, int pxH, ccCo
     return rt->newCCImage(true);
 }
 
-void saveInBackground(CCImage* img, std::filesystem::path file) {
+[[maybe_unused]] void saveInBackground(CCImage* img, std::filesystem::path file) {
     if (!img) return;
     std::thread([img, file] {
         img->saveToFile(file.string().c_str(), true);
@@ -366,7 +366,7 @@ public:
         // ax, ay: where the object's position lies inside the stamp, in pixels from the stamp's left / bottom edge
         // scale: 1 unless the object was shrunk to fit; pixels per unit = 4 * scale
         csv << "id,frame,type,page,x,y,w,h,ax,ay,scale,has_detail,detail_z,base_color,detail_color,z_layer,z_order,"
-               "color_zlayer_related,high_detail,status,offset_x,offset_y\n";
+               "color_zlayer_related,high_detail,status,offset_x,offset_y,object_black,detail_black\n";
         newPage();
         note = Notification::create(fmt::format("Exporting sprites: 0 / {}", keys.size()), NotificationIcon::Loading, 0.f);
         note->retain();
@@ -422,7 +422,7 @@ public:
     }
 
     void row(int id, std::string const& frame, int type, std::string_view status) {
-        pending += fmt::format("{},{},{},-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},0,0\n", id, frame, type, status);
+        pending += fmt::format("{},{},{},-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,{},0,0,0,0\n", id, frame, type, status);
     }
 
     void step(float) {
@@ -522,23 +522,17 @@ public:
             int detailCol = obj->m_detailColor ? obj->m_detailColor->m_defaultColorID : 0;
             if (detailSpr == madeDetail && madeDetail) detailCol = -1; // detail added by us: default unknown
             mark(id, 10);
-            pending += fmt::format("{},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},{},{},{},{},{},{},{},ok,{:.3f},{:.3f}\n", id, frame, type, page,
+            pending += fmt::format("{},{},{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},{},{},{},{},{},{},{},ok,{:.3f},{:.3f},{},{}\n", id, frame, type, page,
                 (int)std::round(sx * PPU), (int)std::round(sy * PPU), (int)std::round(w * PPU), (int)std::round(h * PPU), ax, ay, s,
                 detailSpr ? 1 : 0, detailZ, baseCol, detailCol, (int)obj->m_defaultZLayer, obj->m_defaultZOrder,
-                obj->m_colorZLayerRelated ? 1 : 0, obj->m_isHighDetail ? 1 : 0, obj->m_positionXOffset, obj->m_positionYOffset);
+                obj->m_colorZLayerRelated ? 1 : 0, obj->m_isHighDetail ? 1 : 0, obj->m_positionXOffset, obj->m_positionYOffset,
+                obj->m_isObjectBlack ? 1 : 0, obj->m_isColorSpriteBlack ? 1 : 0);
             done++;
         }
         if (note) note->setString(fmt::format("Exporting sprites: {} / {}", next, keys.size()));
         if (next >= keys.size()) finish();
     }
 };
-
-// ---------------------------------------------------------------- level snapshots
-
-bool snapshotsOn() {
-    return enabled() && Mod::get()->getSettingValue<bool>("snapshots");
-}
-
 
 // ---------------------------------------------------------------- live sprites
 // Sprites copied from objects exactly as a running level shows them: every piece (main sprite, colour sprite,
@@ -581,7 +575,7 @@ struct LiveCapture {
         if (!exists) {
             std::ofstream(dir / "sprites.csv", std::ios::binary)
                 << "id,frame,type,page,x,y,w,h,ax,ay,scale,has_detail,detail_z,base_color,detail_color,z_layer,z_order,"
-                   "color_zlayer_related,high_detail,status,offset_x,offset_y\n";
+                   "color_zlayer_related,high_detail,status,offset_x,offset_y,object_black,detail_black\n";
         }
         newPage();
     }
@@ -632,7 +626,9 @@ struct LiveCapture {
         // the object itself may be hidden while it is off screen; its pieces' own visibility still counts
         if (!n || (!root && !n->isVisible())) return;
         for (auto s : skip) if (n == s) return;
-        if (auto sp = typeinfo_cast<CCSprite*>(n)) out.push_back(sp);
+        // sprites flagged "don't draw" are containers the game never shows (e.g. the flat base frame of slope
+        // decorations, whose visible part is a sloped child); their children still count
+        if (auto sp = typeinfo_cast<CCSprite*>(n)) if (!sp->getDontDraw()) out.push_back(sp);
         if (auto ch = n->getChildren()) for (auto c : CCArrayExt<CCNode*>(ch)) pieces(c, skip, out, false);
     }
 
@@ -700,11 +696,12 @@ struct LiveCapture {
         float ax = (origin.x + ap.x * s - (left - PAD)) * PPU, ay = (origin.y + ap.y * s - (bottom - PAD)) * PPU;
         int baseCol = obj->m_baseColor ? (obj->m_baseColor->m_colorID ? obj->m_baseColor->m_colorID : obj->m_baseColor->m_defaultColorID) : 0;
         int detailCol = obj->m_detailColor ? (obj->m_detailColor->m_colorID ? obj->m_detailColor->m_colorID : obj->m_detailColor->m_defaultColorID) : 0;
-        pending += fmt::format("{},live,{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},-1,{},{},{},{},{},{},ok,{:.3f},{:.3f}\n",
+        pending += fmt::format("{},live,{},{},{},{},{},{},{:.2f},{:.2f},{:.4f},{},-1,{},{},{},{},{},{},ok,{:.3f},{:.3f},{},{}\n",
             obj->m_objectID, (int)obj->m_objectType, page,
             (int)std::round(sx * PPU), (int)std::round(sy * PPU), (int)std::round(w * PPU), (int)std::round(h * PPU), ax, ay, s,
             detailPieces.empty() ? 0 : 1, baseCol, detailCol, (int)obj->m_defaultZLayer, obj->m_defaultZOrder,
-            obj->m_colorZLayerRelated ? 1 : 0, obj->m_isHighDetail ? 1 : 0, obj->m_positionXOffset, obj->m_positionYOffset);
+            obj->m_colorZLayerRelated ? 1 : 0, obj->m_isHighDetail ? 1 : 0, obj->m_positionXOffset, obj->m_positionYOffset,
+            obj->m_isObjectBlack ? 1 : 0, obj->m_isColorSpriteBlack ? 1 : 0);
         captured.insert(obj->m_objectID);
         return true;
     }
@@ -752,101 +749,6 @@ void captureLevelSprites(PlayLayer* pl) {
 }
 
 } // namespace study
-
-class $modify(SnapshotPlayLayer, PlayLayer) {
-    struct Fields {
-        std::filesystem::path dir;
-        std::ofstream csv;
-        float nextX = 0.f;
-        bool opened = false, failed = false;
-        int count = 0;
-    };
-
-    bool openSnapshots() {
-        auto f = m_fields.self();
-        if (f->opened) return !f->failed;
-        auto base = study::currentDir();
-        if (base.empty()) return false; // the study recorder has not started yet
-        f->opened = true;
-        f->dir = base / "snapshots";
-        std::error_code ec;
-        std::filesystem::create_directories(f->dir, ec);
-
-        // shots are kept between sessions so a level can be covered over several runs;
-        // when the level itself changed (e.g. regenerated with new settings) the old shots are thrown away
-        auto hash = std::to_string(std::hash<std::string>{}(m_level ? std::string(m_level->m_levelString) : std::string()));
-        std::string old;
-        { std::ifstream h(f->dir / "level_hash.txt"); std::getline(h, old); }
-        bool fresh = old != hash;
-        if (fresh) {
-            for (auto const& e : std::filesystem::directory_iterator(f->dir, ec)) std::filesystem::remove(e.path(), ec);
-            std::ofstream(f->dir / "level_hash.txt", std::ios::trunc) << hash << "\n";
-        } else {
-            // continue after the furthest shot already taken
-            std::ifstream in(f->dir / "snapshots.csv");
-            std::string line;
-            std::getline(in, line);
-            while (std::getline(in, line)) {
-                auto a = line.find(','), b = line.find(',', a + 1);
-                if (a == std::string::npos || b == std::string::npos) continue;
-                float x = std::strtof(line.c_str() + a + 1, nullptr);
-                f->nextX = std::max(f->nextX, x + (float)Mod::get()->getSettingValue<int64_t>("snapshot-every"));
-                f->count++;
-            }
-        }
-        f->csv.open(f->dir / "snapshots.csv", std::ios::binary | std::ios::app);
-        if (!f->csv) { f->failed = true; return false; }
-        if (fresh) {
-            // level (x, y) -> screen point: sx = a*x + c*y + tx, sy = b*x + d*y + ty  (the object layer's world transform)
-            // screen point -> pixel: px = sx * img_w / win_w, py (from the top) = img_h - sy * img_h / win_h
-            f->csv << "file,player_x,player_y,camera_x,camera_y,zoom,a,b,c,d,tx,ty,win_w,win_h,img_w,img_h,mode,mirror\n";
-        }
-        return true;
-    }
-
-    void postUpdate(float dt) {
-        PlayLayer::postUpdate(dt);
-        if (!study::snapshotsOn() || !m_player1 || m_player1->m_isDead) return;
-        if (m_player1->m_position.x < m_fields->nextX) return;
-        if (!openSnapshots()) return;
-        if (typeinfo_cast<CCTransitionScene*>(CCDirector::get()->getRunningScene())) return;
-        this->takeSnapshot();
-    }
-
-    void takeSnapshot() {
-        auto f = m_fields.self();
-        auto scene = CCDirector::get()->getRunningScene();
-        if (!scene || !m_objectLayer) return;
-        auto win = CCDirector::get()->getWinSize();
-        int pxW = (int)std::clamp<int64_t>(Mod::get()->getSettingValue<int64_t>("snapshot-width"), 320, 3840);
-        int pxH = (int)std::round(pxW * win.height / win.width);
-
-        // hide the HUD (pause button, percentage, progress bar) so only the level is captured
-        std::vector<std::pair<CCNode*, bool>> hidden;
-        for (CCNode* n : { (CCNode*)m_uiLayer, (CCNode*)m_percentageLabel, (CCNode*)m_progressBar }) {
-            if (n) { hidden.emplace_back(n, n->isVisible()); n->setVisible(false); }
-        }
-        auto img = study::renderNode(scene, win.width, win.height, pxW, pxH, { 0, 0, 0, 1 });
-        for (auto& [n, v] : hidden) n->setVisible(v);
-        if (!img) return;
-
-        float px = m_player1->m_position.x;
-        auto name = fmt::format("snap_{:06}.jpg", (int)std::round(px));
-        study::saveInBackground(img, f->dir / name);
-
-        auto t = m_objectLayer->nodeToWorldTransform();
-        auto const& gs = m_gameState;
-        const char* mode = m_player1->m_isShip ? "ship" : m_player1->m_isBall ? "ball" : m_player1->m_isBird ? "ufo"
-            : m_player1->m_isDart ? "wave" : m_player1->m_isRobot ? "robot" : m_player1->m_isSpider ? "spider"
-            : m_player1->m_isSwing ? "swing" : "cube";
-        f->csv << fmt::format("{},{:.2f},{:.2f},{:.2f},{:.2f},{:.4f},{:.5f},{:.5f},{:.5f},{:.5f},{:.2f},{:.2f},{:.2f},{:.2f},{},{},{},{:.2f}\n", name, px,
-            m_player1->m_position.y, gs.m_cameraPosition.x, gs.m_cameraPosition.y, gs.m_cameraZoom, t.a, t.b, t.c, t.d, t.tx, t.ty,
-            win.width, win.height, pxW, pxH, mode, m_cameraFlip);
-        f->csv.flush();
-        f->count++;
-        f->nextX = px + (float)Mod::get()->getSettingValue<int64_t>("snapshot-every");
-    }
-};
 
 // copies the look of every object type a level uses while you play it (study mode)
 class $modify(LiveSpritePlayLayer, PlayLayer) {

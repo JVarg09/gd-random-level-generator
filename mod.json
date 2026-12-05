@@ -8,7 +8,7 @@
   },
   "id": "jayden.random-level-generator",
   "name": "Random Level Generator",
-  "version": "v2.2.9",
+  "version": "v2.3.1",
   "developer": "Jayden",
   "description": "Generate random, bot-verified levels right inside GD and play them instantly.",
   "resources": {
@@ -403,36 +403,6 @@
       "default": true,
       "enable-if": "study-mode",
       "description": "While recording, copies the exact look of every kind of object on screen (all the pieces the game adds when a level loads) to the <cg>live_sprites</c> folder, for drawing levels outside the game."
-    },
-    "snapshots": {
-      "type": "bool",
-      "name": "Take level snapshots",
-      "default": true,
-      "enable-if": "study-mode",
-      "description": "While recording, saves a picture of the screen every few blocks of progress (into the level's <cg>snapshots</c> folder), so the real look of the level can be studied. Shots continue where the last session stopped, so you can cover a level over several runs (practice mode is fine)."
-    },
-    "snapshot-every": {
-      "type": "int",
-      "name": "Snapshot spacing (units)",
-      "default": 450,
-      "min": 100,
-      "max": 2000,
-      "enable-if": "study-mode",
-      "description": "Distance the player travels between snapshots. A block is 30 units; the screen is about 570 units wide.",
-      "control": {
-        "slider": false
-      }
-    },
-    "snapshot-width": {
-      "type": "int",
-      "name": "Snapshot width (pixels)",
-      "default": 1280,
-      "min": 320,
-      "max": 3840,
-      "enable-if": "study-mode",
-      "control": {
-        "slider": false
-      }
     },
     "atlas-hitboxes": {
       "type": "bool",
