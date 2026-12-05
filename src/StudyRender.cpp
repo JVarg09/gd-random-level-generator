@@ -6,6 +6,10 @@
 #include <Geode/Geode.hpp>
 #include <Geode/binding/GameObject.hpp>
 #include <Geode/binding/EffectGameObject.hpp>
+#include <Geode/binding/AnimatedGameObject.hpp>
+#include <Geode/binding/CCSpritePart.hpp>
+#include <Geode/binding/CCPartAnimSprite.hpp>
+#include <Geode/binding/CCAnimatedSprite.hpp>
 #include <Geode/binding/ObjectToolbox.hpp>
 #include <Geode/binding/PlayerObject.hpp>
 #include <Geode/binding/UILayer.hpp>
@@ -655,6 +659,8 @@ struct LiveCapture {
         // the object itself may be hidden while it is off screen; its pieces' own visibility still counts
         if (!n || (!root && !n->isVisible())) return;
         for (auto s : skip) if (n == s) return;
+        // animated part-sprites (monsters and other animated objects) crash when cloned; leave them out
+        if (typeinfo_cast<CCSpritePart*>(n) || typeinfo_cast<CCPartAnimSprite*>(n) || typeinfo_cast<CCAnimatedSprite*>(n)) return;
         // sprites flagged "don't draw" are containers the game never shows (e.g. the flat base frame of slope
         // decorations, whose visible part is a sloped child); their children still count
         if (auto sp = typeinfo_cast<CCSprite*>(n)) if (!sp->getDontDraw()) out.push_back(sp);
@@ -666,6 +672,9 @@ struct LiveCapture {
     // removed, so the stamp is the flipped look exactly as the game shows it (whether the game flips the sprites or
     // the node), and the csv says so; the renderer flips it back.
     bool capture(GameObject* obj, bool mirrored = false) {
+        // animated objects (the big monsters etc.) are built from animation parts that crash when cloned; their
+        // exported sprite is used instead
+        if (typeinfo_cast<AnimatedGameObject*>(obj)) { captured.insert(obj->m_objectID); return true; }
         auto objColor = obj->getColor();
         auto detail = obj->m_colorSprite;
         auto detailColor = detail ? detail->getColor() : ccColor3B{ 255, 255, 255 };
