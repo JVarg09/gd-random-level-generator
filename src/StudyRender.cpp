@@ -546,6 +546,8 @@ bool sameColor(ccColor3B a, ccColor3B b) { return a.r == b.r && a.g == b.g && a.
 struct LiveCapture {
     std::filesystem::path dir;
     std::set<int> captured;
+    std::set<int> skipIds;                       // object types that crashed a capture before
+    std::set<CCTexture2D*> textures;             // textures the game really has loaded
     CCNode* baseRoot = nullptr;
     CCNode* detailRoot = nullptr;
     float shelfX = 0, shelfY = 0, shelfH = 0;
@@ -571,6 +573,21 @@ struct LiveCapture {
                 if (c != std::string::npos) page = std::max(page, std::atoi(line.c_str() + c + 1) + 1);
                 captured.insert(id);
             }
+        }
+        // a capture that crashed the game left its object id behind: never try that type again
+        {
+            std::ifstream cur(dir / "_current.txt");
+            int bad = 0;
+            if (cur >> bad) {
+                std::ofstream(dir / "_skip.txt", std::ios::app) << bad << "\n";
+                log::warn("Live sprites: object {} crashed last time, skipping it", bad);
+            }
+            cur.close();
+            std::error_code ec2;
+            std::filesystem::remove(dir / "_current.txt", ec2);
+            std::ifstream sk(dir / "_skip.txt");
+            int id;
+            while (sk >> id) skipIds.insert(id);
         }
         if (!exists) {
             std::ofstream(dir / "sprites.csv", std::ios::binary)
@@ -604,6 +621,18 @@ struct LiveCapture {
         page++;
         newPage();
     }
+
+    void refreshTextures() {
+        textures.clear();
+        auto cache = CCTextureCache::sharedTextureCache();
+        if (!cache || !cache->m_pTextures) return;
+        for (auto [key, tex] : CCDictionaryExt<std::string, CCTexture2D*>(cache->m_pTextures)) {
+            if (tex) textures.insert(tex);
+        }
+    }
+
+    void markCurrent(int id) { std::ofstream(dir / "_current.txt", std::ios::trunc) << id << std::flush; }
+    void clearCurrent() { std::error_code ec; std::filesystem::remove(dir / "_current.txt", ec); }
 
     // one cloned piece: same frame, same placement relative to the object's own content space
     static CCSprite* clonePiece(CCSprite* sp, CCAffineTransform const& toObject) {
@@ -668,6 +697,9 @@ struct LiveCapture {
 
         CCRect box; bool any = false;
         auto addTo = [&](CCNode* parent, CCSprite* sp, ccColor3B follow, bool isRoot) {
+            // some special sprites have no real texture (or a stale one); cloning those crashes
+            auto tex = sp->getTexture();
+            if (!tex || !textures.contains(tex)) return;
             auto c = clonePiece(sp, toObject);
             if (!c) return;
             auto col = sp->getColor();
@@ -734,20 +766,25 @@ struct LiveCapture {
     void captureLevel(PlayLayer* pl) {
         if (!pl->m_objects) return;
         open();
+        refreshTextures();
         int n = 0;
         for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
-            if (!obj || captured.contains(obj->m_objectID) || !plain(obj)) continue;
+            if (!obj || captured.contains(obj->m_objectID) || skipIds.contains(obj->m_objectID) || !plain(obj)) continue;
+            markCurrent(obj->m_objectID);
             if (!capture(obj)) { flush(); capture(obj); }
             n++;
         }
         // types that only appear flipped: copy a flipped one as it looks, marked as flipped
         for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
-            if (!obj || captured.contains(obj->m_objectID) || obj->m_isHide) continue;
+            if (!obj || captured.contains(obj->m_objectID) || skipIds.contains(obj->m_objectID) || obj->m_isHide) continue;
             if (obj->getScaleX() == 0.f || obj->getScaleY() == 0.f) continue;
+            markCurrent(obj->m_objectID);
             if (!capture(obj, true)) { flush(); capture(obj, true); }
             n++;
         }
+        markCurrent(-1);
         flush();
+        clearCurrent();
         log::info("Live sprites: copied {} object types from this level", n);
     }
 
@@ -756,10 +793,14 @@ struct LiveCapture {
         if (!pl->m_objects) return;
         open();
         int budget = 40;
+        bool refreshed = false;
         for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
-            if (!obj || captured.contains(obj->m_objectID)) continue;
+            if (!obj || captured.contains(obj->m_objectID) || skipIds.contains(obj->m_objectID)) continue;
             if (!obj->getParent() || !obj->isVisible() || !plain(obj)) continue;
+            if (!refreshed) { refreshTextures(); refreshed = true; }
+            markCurrent(obj->m_objectID);
             if (!capture(obj)) { flush(); capture(obj); }
+            clearCurrent();
             if (--budget <= 0) break;
         }
     }
