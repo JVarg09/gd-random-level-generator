@@ -27,7 +27,7 @@ from PIL import Image, ImageDraw
 
 class Stamp:
     __slots__ = ("id", "frame", "page", "x", "y", "w", "h", "ax", "ay", "scale", "has_detail", "detail_z",
-                 "base_color", "detail_color", "z_layer", "z_order", "editor_only", "off_x", "off_y", "folder", "live", "flip_x", "flip_y")
+                 "base_color", "detail_color", "z_layer", "z_order", "editor_only", "off_x", "off_y", "folder", "live", "flip_x", "flip_y", "black", "detail_black")
 
 
 class Sprites:
@@ -54,6 +54,11 @@ class Sprites:
                     s.z_layer, s.z_order = int(r["z_layer"]), int(r["z_order"])
                     s.live = s.frame == "live"
                     prev = self.stamps.get(s.id)
+                    s.black, s.detail_black = r.get("object_black") == "1", r.get("detail_black") == "1"
+                    if prev is not None and s.live:
+                        # copies from a level carry that level's colour choices; the export holds the true defaults
+                        s.base_color, s.detail_color = prev.base_color, prev.detail_color
+                        s.z_layer, s.z_order = prev.z_layer, prev.z_order
                     s.editor_only = s.frame.startswith("edit_") or bool(prev and prev.editor_only)
                     # some objects are drawn shifted from their level position (e.g. spike strips sit on their base)
                     s.off_x, s.off_y = float(r.get("offset_x") or 0), float(r.get("offset_y") or 0)
@@ -122,7 +127,7 @@ def fnum(d, k, default=0.0):
 # ------------------------------------------------------------------ colours
 
 DEFAULTS = {1000: (40, 125, 255), 1001: (0, 102, 255), 1002: (255, 255, 255), 1009: (0, 102, 255),
-            1010: (0, 0, 0), 1011: (255, 255, 255), 1005: (125, 255, 0), 1006: (0, 255, 255)}
+            1010: (0, 0, 0), 1011: (255, 255, 255), 1005: (76, 124, 175), 1006: (0, 187, 187)}
 PLAYER = {1: (125, 255, 0), 2: (0, 255, 255)}
 LEGACY_TRIGGERS = {29: 1000, 30: 1001, 104: 1002, 105: 1004, 221: 1, 717: 2, 718: 3, 743: 4, 744: 1003, 900: 1009}
 
@@ -489,15 +494,20 @@ def main():
             cols = {"base": int(lv["base_id"]) or int(lv["base_default"]),
                     "detail": int(lv["detail_id"]) or int(lv["detail_default"])}
             # "black" objects: with no channel of their own the game draws that layer black
-            if lv.get("object_black") == "1" and int(lv["base_id"]) == 0:
+            # (also when the level points them at the plain object colour 1004: they still show black)
+            if lv.get("object_black") == "1" and cols["base"] in (0, 1004):
                 cols["base"] = 1010
-            if lv.get("detail_black") == "1" and int(lv["detail_id"]) == 0:
+            if lv.get("detail_black") == "1" and cols["detail"] in (0, 1004):
                 cols["detail"] = 1010
         else:
             zl = int(fnum(o, "24", 0)) or s.z_layer or ZLAYER_DEFAULT
             zo = int(fnum(o, "25", 0)) or s.z_order
             cols = {"base": int(fnum(o, "21", 0)) or s.base_color or 1004,
                     "detail": int(fnum(o, "22", 0)) or s.detail_color}
+            if s.black and cols["base"] in (0, 1004):
+                cols["base"] = 1010
+            if s.detail_black and cols["detail"] in (0, 1004):
+                cols["detail"] = 1010
         if lv and lv.get("draw_x"):
             # the game's object layer puts the ground at y = 90; level files put it at 0
             pos = (float(lv["draw_x"]), float(lv["draw_y"]) - 90.0)

@@ -8,7 +8,7 @@
   },
   "id": "jayden.random-level-generator",
   "name": "Random Level Generator",
-  "version": "v2.3.6",
+  "version": "v3.0.2",
   "developer": "Jayden",
   "description": "Generate random, bot-verified levels right inside GD and play them instantly.",
   "resources": {
@@ -291,14 +291,16 @@
       "name": "New colours every section",
       "default": true
     },
-    "block-style": {
+    "decoration": {
       "type": "string",
-      "name": "Block style",
-      "default": "Classic",
+      "name": "Decoration",
+      "default": "Classic (levels 1-9)",
       "one-of": [
-        "Classic",
-        "Plain"
-      ]
+        "Classic (levels 1-9)",
+        "Blocks only",
+        "None"
+      ],
+      "description": "<cy>Classic</c>: the block set, planks, ground spikes, rods, chains and faces of the first main levels, tiled the way RobTop does. <cy>Blocks only</c>: the tiled block set without extra decoration. <cy>None</c>: plain blocks."
     },
     "background": {
       "type": "int",
@@ -311,7 +313,8 @@
         "slider-step": 1,
         "arrows": true,
         "big-arrows": false
-      }
+      },
+      "enable-if": "!random-scenery"
     },
     "ground": {
       "type": "int",
@@ -324,7 +327,14 @@
         "slider-step": 1,
         "arrows": true,
         "big-arrows": false
-      }
+      },
+      "enable-if": "!random-scenery"
+    },
+    "random-scenery": {
+      "type": "bool",
+      "name": "Random background and ground",
+      "default": false,
+      "description": "Pick the background and ground from the seed instead of the IDs above."
     },
     "t-song": {
       "type": "title",

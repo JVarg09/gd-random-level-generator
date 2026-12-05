@@ -119,7 +119,10 @@ gdgen::Config configFromSettings(std::string const& seed) {
 
     c.theme = indexOf(strSetting("theme"), { "Vivid", "Neon", "Pastel", "Dark", "Mono", "Classic blue" }, 0);
     c.colorTriggers = boolSetting("color-triggers");
-    c.plainBlocks = strSetting("block-style") == "Plain";
+    auto deco = strSetting("decoration");
+    c.plainBlocks = deco == "None";
+    c.decoration = deco.starts_with("Classic");
+    c.randomScenery = boolSetting("random-scenery");
     c.bgId = (int)intSetting("background");
     c.groundId = (int)intSetting("ground");
     return c;

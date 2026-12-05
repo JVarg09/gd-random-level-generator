@@ -1,7 +1,12 @@
-// Random level generator: GD physics measured from the main levels, levels built from gameplay phrases cut from
-// the 22 main levels (one consistent block style), verified by replaying the phrases with a bot.
+// Random level generator (v3). GD physics measured from the main levels. Gameplay is composed fresh for every seed:
+//  - cube / robot: obstacle ideas from the main levels (spike groups, platforms over pits, stairs, hops, ceilings,
+//    orb and pad jumps) with random sizes and spacing; a solver finds the inputs and measures each timing window,
+//    which is what difficulty controls
+//  - ship / ufo / wave / swing / ball / spider: a smooth random path is flown first, then blocks and spikes are built
+//    around it with a clearance that depends on difficulty, so every section is possible by construction
+// Pacing (section lengths, mode / speed / size changes) follows the main levels per difficulty. Decoration follows the
+// classic style of the first main levels (grid block set with RobTop's tiling rules, ground deco, rods, chains).
 #include "Generator.hpp"
-#include "Phrases.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -131,12 +136,12 @@ Obj spike(int col, double baseY, bool down = false) {
 // ground spikes (9): sits at base+2, hitbox 9x11 from -4 to +7
 Obj gspike(int col, double baseY, bool down = false) {
     Obj o; o.id = 9; o.x = col * U + 15; o.y = down ? baseY - 2 : baseY + 2; o.rot = down ? 180 : 0; o.cat = HAZARD; o.hasHb = true;
-    o.hb = box(o.x, down ? baseY - 1.5 : baseY + 1.5, 4.7, 5.6); return o;
+    o.hb = box(o.x, o.y, 4.5, 5.4); return o;
 }
 // isSmall spike (39): sits at base+6, hitbox 6x6 from 2 to 8
 Obj sspike(int col, double baseY, bool down = false) {
     Obj o; o.id = 39; o.x = col * U + 15; o.y = down ? baseY - 6 : baseY + 6; o.rot = down ? 180 : 0; o.cat = HAZARD; o.hasHb = true;
-    o.hb = box(o.x, down ? baseY - 5 : baseY + 5, 3.2, 3.2); return o;
+    o.hb = box(o.x, o.y, 3, 2.8); return o;
 }
 // 45-degree slope (1743): FR floor rising, FF floor falling (flipX), CR ceiling rising (flipX+flipY), CF ceiling falling (flipY)
 Obj slope(int col, int row, Slope sl) {
@@ -372,71 +377,8 @@ Pal palette(RNG& R, int theme) {
 }
 
 using Seq = std::vector<uint8_t>;
-
-using Seq = std::vector<uint8_t>;
 constexpr double NIL = std::numeric_limits<double>::quiet_NaN();
 inline bool isNil(double v) { return std::isnan(v); }
-
-// ---------- phrase library (cut from the main levels) ----------
-struct PObj { int id; double dx, dy; int rot, fx, fy; char cat; double hx, hy, hw, hh, r; };
-struct Phrase {
-    int mode = 0, mini = 0, speed = 1, band = 1, level = 0; bool whole = false;
-    double len = 0, entryY = 0, entryVy = 0, exitY = 0, phase = 0; int entryGs = 1, exitGs = 1;
-    std::vector<std::pair<double, double>> holds;
-    std::vector<float> path;            // recorded y every 8 units
-    std::vector<PObj> objs;
-    bool hasSaw = false, hasSlope = false, hasOrb = false, hasPad = false, hasGravity = false;
-};
-std::vector<Phrase> const& phrases() {
-    static std::vector<Phrase> lib = [] {
-        std::vector<Phrase> out;
-        for (int i = 0; i < PHRASE_COUNT; i++) {
-            std::string line = PHRASES[i];
-            size_t a = line.find(';'), b = line.find(';', a + 1), c = line.find(';', b + 1);
-            if (a == std::string::npos || b == std::string::npos || c == std::string::npos) continue;
-            Phrase p;
-            int whole = 0;
-            std::sscanf(line.c_str(), "%d,%d,%d,%d,%d,%lf,%lf,%lf,%d,%lf,%d,%lf,%d", &p.mode, &p.mini, &p.speed, &p.band, &whole, &p.len,
-                &p.entryY, &p.entryVy, &p.entryGs, &p.exitY, &p.exitGs, &p.phase, &p.level);
-            p.whole = whole;
-            std::string holds = line.substr(a + 1, b - a - 1), path = line.substr(b + 1, c - b - 1), objs = line.substr(c + 1);
-            for (size_t pos = 0; pos < holds.size();) {
-                size_t end = holds.find('/', pos); std::string tok = holds.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
-                double h0, h1; if (std::sscanf(tok.c_str(), "%lf-%lf", &h0, &h1) == 2) p.holds.push_back({ h0, h1 });
-                if (end == std::string::npos) break; pos = end + 1;
-            }
-            for (size_t pos = 0; pos < path.size();) {
-                size_t end = path.find(' ', pos); p.path.push_back((float)std::atof(path.substr(pos, end - pos).c_str()));
-                if (end == std::string::npos) break; pos = end + 1;
-            }
-            for (size_t pos = 0; pos < objs.size();) {
-                size_t end = objs.find('|', pos); std::string tok = objs.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
-                PObj o{}; char cat = 'S';
-                if (std::sscanf(tok.c_str(), "%d,%lf,%lf,%d,%d,%d,%c,%lf,%lf,%lf,%lf,%lf", &o.id, &o.dx, &o.dy, &o.rot, &o.fx, &o.fy, &cat, &o.hx, &o.hy, &o.hw, &o.hh, &o.r) == 12) {
-                    o.cat = cat; p.objs.push_back(o);
-                    if (cat == 'H' && o.r > 0) p.hasSaw = true;
-                    if (cat == 'L') p.hasSlope = true;
-                    if (cat == 'O' || cat == 'B') p.hasOrb = true;
-                    if (cat == 'P' || cat == 'Q') p.hasPad = true;
-                    if (cat == 'G' || cat == 'B' || cat == 'Q') p.hasGravity = true;
-                }
-                if (end == std::string::npos) break; pos = end + 1;
-            }
-            out.push_back(std::move(p));
-        }
-        return out;
-    }();
-    return lib;
-}
-
-// where a slope's right angle ends up after GD's flip, then clockwise rotation (0 BR, 1 BL, 2 TL, 3 TR)
-Slope slopeKind(int rot, int fx, int fy) {
-    int c = 0;                                   // an unflipped slope is solid under a diagonal rising to the right
-    if (fx) c = c == 0 ? 1 : c == 1 ? 0 : c == 2 ? 3 : 2;
-    if (fy) c = c == 0 ? 3 : c == 3 ? 0 : c == 1 ? 2 : 1;
-    c = (c + ((rot % 360) + 360) % 360 / 90) % 4;   // clockwise: BR -> BL -> TL -> TR
-    return c == 0 ? SL_FR : c == 1 ? SL_FF : c == 2 ? SL_CR : SL_CF;
-}
 
 // Pacing measured from the main levels, by difficulty 1..10 (Stereo Madness .. Deadlocked).
 struct Profile { double changesPerMin, cubeShare, miniPerMin, speedPerMin; };
@@ -448,19 +390,33 @@ Profile profileFor(int d) {
     return T[std::clamp(d, 1, 10) - 1];
 }
 
+// classic deco ids (levels 1-9)
+enum DecoID { PLANK = 40, CHAIN = 41, ROD_L = 15, ROD_M = 16, ROD_S = 17, GSPIKE = 9, SSPIKE = 39 };
+
+Obj plank(int col, int topRow) {   // half-height slab, top flush with the grid line at topRow * 30
+    Obj o; o.id = PLANK; o.x = col * U + 15; o.y = topRow * U - 7; o.cat = SOLID; o.hasHb = true; o.hb = box(o.x, o.y, 15, 7); return o;
+}
+Obj deco(int id, double x, double y, int rot = 0, int fy = 0) { Obj o; o.id = id; o.x = x; o.y = y; o.rot = rot; o.fy = fy; o.cat = DECO; return o; }
+
 // ---------- generator ----------
 struct Gen {
-    Config cfg; RNG R; int d; double margin; World W; std::vector<Obj*> Q;
+    Config cfg; RNG R; int d; double t01; double margin; World W; std::vector<Obj*> Q;
     Seq held; int tick = 0; State st; Spec spec0; Pal colors0;
     std::vector<Section> sections; std::map<std::string, int> use;
-    std::vector<int> allowedModes, allowedSpeeds, usedCount;
-    double lastEnd = 0;   // x where the last placed phrase ends
+    std::vector<int> allowedModes, allowedSpeeds;
+    double frontier = 0;   // everything up to here is built
     double endX = 0;
+    int bgId = 1, groundId = 1;
 
     Gen(Config c) : cfg(std::move(c)), R(cfg.seed) {
         d = std::clamp(cfg.difficulty, 1, 10);
-        margin = cfg.margin < 0 ? 1.5 : std::max(0.0, cfg.margin * 0.4);   // phrases are proven by a human run; keep a small safety pad
+        t01 = (d - 1) / 9.0;
+        // safety pad on hazards while building (the forgiveness); the final check runs without it
+        margin = cfg.margin < 0 ? 4.0 - 2.5 * t01 : std::max(0.0, cfg.margin);
     }
+    double lerp(double a, double b) const { return a + (b - a) * t01; }
+    static int colOf(double x) { return (int)std::floor(x / U); }
+    bool flying(int m) const { return m == SHIP || m == UFO || m == WAVE || m == SWING; }
 
     bool commit(Seq const& seq) {
         State snap = st; size_t hl = held.size(); int tk = tick;
@@ -468,7 +424,7 @@ struct Gen {
         return true;
     }
 
-    // ---- small controllers ----
+    // ---------------- controllers for free movement ----------------
     struct Steer { double tgt = 75; int last = -9999, held = 0; };
     int steer(State const& s, Steer& m, int i) {
         int up = s.gs > 0 ? 1 : -1;
@@ -502,166 +458,382 @@ struct Gen {
             default: return 0;
         }
     }
-    bool flying(int m) const { return m == SHIP || m == UFO || m == WAVE || m == SWING; }
     // move ahead to x without touching anything: roll for ground modes, hold a cruising height when flying
     bool cruiseTo(double x, double tgtY = 75) {
         State s = st; Seq seq; Steer m; m.tgt = tgtY;
-        for (int i = 0; s.x < x && i < TPS * 8; i++) { int h = steer(s, m, i); step(s, h, W, margin, Q); seq.push_back(h); if (s.dead) return false; }
+        for (int i = 0; s.x < x && i < TPS * 10; i++) { int h = steer(s, m, i); step(s, h, W, margin, Q); seq.push_back(h); if (s.dead) return false; }
         return commit(seq);
     }
 
-    // ---- placing a phrase ----
-    std::vector<Obj*> place(Phrase const& p, double X0) {
-        std::vector<Obj*> added;
-        for (auto const& o : p.objs) {
-            Obj ob; ob.id = o.id; ob.x = X0 + o.dx; ob.y = o.dy; ob.rot = o.rot; ob.fx = o.fx; ob.fy = o.fy; ob.r = o.r; ob.hasHb = true;
-            ob.hb = { ob.x + o.hx, ob.x + o.hx + o.hw, ob.y + o.hy, ob.y + o.hy + o.hh };
-            switch (o.cat) {
-                case 'S': ob.cat = SOLID; break;
-                case 'L': ob.cat = SOLID; ob.sl = slopeKind(o.rot, o.fx, o.fy); break;
-                case 'H': ob.cat = HAZARD; break;
-                case 'O': case 'B': ob.cat = ORB; break;
-                case 'P': case 'Q': ob.cat = PAD; break;
-                case 'G': ob.cat = PORTAL; ob.eff.gs = o.id == 11 ? -1 : 1; break;
-                default: continue;
-            }
-            added.push_back(W.add(ob));
-        }
-        return added;
+    // ---------------- building helpers ----------------
+    struct Build { std::vector<Obj*> objs; double x1 = 0; };
+    Obj* put(Build& b, Obj const& o) {
+        Obj* p = W.add(o); b.objs.push_back(p);
+        b.x1 = std::max(b.x1, o.hasHb ? o.hb.x1 : o.x + 15);
+        return p;
     }
-    // replay the recorded inputs (by x, so it does not matter how fast we arrived), allowing a small timing shift
-    bool replay(Phrase const& p, double X0, double shift, Seq& seq) {
-        State s = st; seq.clear(); size_t k = 0;
-        for (int i = 0; i < TPS * 20; i++) {
-            double rel = s.x - X0 + shift;
-            if (rel >= p.len) break;
-            while (k < p.holds.size() && rel >= p.holds[k].second) k++;
-            int h = (k < p.holds.size() && rel >= p.holds[k].first) ? 1 : 0;
-            step(s, h, W, margin, Q); seq.push_back(h);
-            if (s.dead) return false;
-        }
-        return s.mode == p.mode;   // a phrase never changes mode on its own
-    }
-    // follow the recorded path instead (flying modes): forgiving of a slightly different entry
-    bool follow(Phrase const& p, double X0, Seq& seq) {
-        State s = st; seq.clear(); Steer m;
-        for (int i = 0; i < TPS * 20; i++) {
-            double rel = s.x - X0;
-            if (rel >= p.len) break;
-            double look = rel + (s.mode == SHIP ? 24 : s.mode == WAVE ? 6 : 36);
-            int idx = std::clamp((int)(look / 8), 0, (int)p.path.size() - 1);
-            m.tgt = p.path.empty() ? 75 : p.path[idx];
-            int h = steer(s, m, i);
-            step(s, h, W, margin, Q); seq.push_back(h);
-            if (s.dead) return false;
-        }
-        return true;
-    }
-    bool groundMode2(int m) const { return m == CUBE || m == ROBOT || m == BALL || m == SPIDER; }
-    // get the player into the phrase's starting state, then return where the phrase must start
-    bool prepare(Phrase const& p, double& X0) {
-        double hs = params(st).hs;
-        double minX = std::max(st.x + 6, lastEnd + 12);
-        if (groundMode2(st.mode)) {
-            if (p.entryGs != st.gs) return false;
-            // settle onto the floor (or the ceiling for an upside-down ball/spider)
-            State s = st; Seq seq;
-            double target = st.gs > 0 ? hs : bound(st.mode) - hs;
-            for (int i = 0; i < TPS * 3 && !(s.grounded && std::fabs(s.y - target) < 0.6); i++) { step(s, 0, W, margin, Q); seq.push_back(0); if (s.dead) return false; }
-            if (!(s.grounded && std::fabs(s.y - target) < 0.6)) return false;
-            if (!commit(seq)) return false;
-            minX = std::max(minX, st.x + 6);
-            // a little flat ground before the next phrase, like the gaps in the main levels
-            minX += R.weighted<double>({ { 0, 0.45 }, { 15, 0.3 }, { 30, 0.17 }, { 50, 0.08 } });
-        } else {
-            if (p.entryGs != st.gs) return false;
-            State s = st; Seq seq; Steer m; m.tgt = p.entryY;
-            double tol = st.mode == SHIP ? 8 : st.mode == WAVE ? 4 : 18;
-            int stable = 0;
-            for (int i = 0; i < TPS * 4; i++) {
-                int h = steer(s, m, i); step(s, h, W, margin, Q); seq.push_back(h);
-                if (s.dead) return false;
-                bool calm = st.mode == WAVE || std::fabs(s.vy) < 140;   // the wave always moves diagonally
-                stable = std::fabs(s.y - p.entryY) < tol && calm ? stable + 1 : 0;
-                if (stable > (st.mode == WAVE ? 0 : 12) && s.x >= minX) break;
-            }
-            if (stable <= (st.mode == WAVE ? 0 : 12)) return false;
-            if (!commit(seq)) return false;
-            minX = std::max(minX, st.x + 2);
-        }
-        X0 = p.phase + U * std::ceil((minX - p.phase) / U);   // keep RobTop's grid alignment
-        // ride up to the start without touching anything
-        State s = st; Seq seq; Steer m; m.tgt = groundMode2(st.mode) ? 75 : p.entryY;
-        for (int i = 0; s.x + s.vx * DT < X0 && i < TPS * 4; i++) { int h = steer(s, m, i); step(s, h, W, margin, Q); seq.push_back(h); if (s.dead) return false; }
-        return commit(seq);
-    }
-    bool tryPhrase(int idx) {
-        auto const& p = phrases()[idx];
-        size_t objs0 = W.objs.size(); State snapSt = st; size_t hl = held.size(); int tk = tick; double snapEnd = lastEnd;
-        auto undo = [&](std::vector<Obj*> const& added) { for (Obj* o : added) W.remove(o); st = snapSt; held.resize(hl); tick = tk; lastEnd = snapEnd; (void)objs0; };
-        double X0;
-        if (!prepare(p, X0)) { undo({}); use[std::string("~prepare failed ") + MODE_NAMES[p.mode]]++; return false; }
-        // the phrase must not overlap anything already placed
+    void undo(Build& b) { for (Obj* o : b.objs) W.remove(o); b.objs.clear(); }
+    bool cellFree(int c, int row) {   // no solid / hazard already in this grid cell (rows start at 1 above the ground)
         std::vector<Obj*> tmp;
-        for (Obj* o : W.query(X0 - 6, X0 + p.len + 6, tmp)) if (!o->gone && o->cat != TRIGGER && o->hb.x1 > X0 - 6) { undo({}); use["~overlap"]++; return false; }
-        auto added = place(p, X0);
-        Seq seq; bool ok = false;
-        static const double SHIFTS[] = { 0, -2, 2, -4, 4, -7, 7, -11, 11 };
-        for (double sh : SHIFTS) if (replay(p, X0, sh, seq)) { ok = true; break; }   // your recorded inputs (a wave just runs a few units off, in parallel)
-        if (!ok && flying(st.mode)) ok = follow(p, X0, seq);                      // else track the recorded line
-        if (!ok || !commit(seq)) { undo(added); use[std::string("~replay failed ") + MODE_NAMES[p.mode]]++; return false; }
-        lastEnd = X0 + p.len;
-        usedCount[idx]++;
-        use[std::string(MODE_NAMES[p.mode]) + " phrase (level " + std::to_string(p.level) + ")"]++;
+        double x0 = c * U + 1, x1 = c * U + U - 1, y0 = (row - 1) * U + 1, y1 = row * U - 1;
+        for (Obj* o : W.query(x0, x1, tmp)) if (!o->gone && (o->cat == SOLID || o->cat == HAZARD) && o->hb.x1 > x0 && o->hb.x0 < x1 && o->hb.y1 > y0 && o->hb.y0 < y1) return false;
         return true;
     }
-    bool phraseAllowed(Phrase const& p) const {
-        auto& F = cfg.features;
-        if (p.band > d + 1) return false;
-        if (p.level == 22) return false;   // Dash moves its layout with triggers: the saved positions are not what you play
-        if (p.hasSaw && !F.saws) return false;
-        if (p.hasSlope && !cfg.slopes) return false;
-        if (p.hasOrb && !(F.orbYellow || F.orbPink)) return false;
-        if (p.hasPad && !(F.padYellow || F.padPink)) return false;
-        if (p.hasGravity && !F.gravity) return false;
-        return true;
-    }
-    int countFor(int mode, bool mini, int speed) const {
-        int n = 0;
-        for (auto const& p : phrases()) if (p.mode == mode && p.mini == (int)mini && p.speed == speed && phraseAllowed(p)) n++;
-        return n;
-    }
-    bool pickAndPlace(bool first) {
-        std::vector<std::pair<int, double>> pool;
-        auto const& lib = phrases();
-        for (int i = 0; i < (int)lib.size(); i++) {
-            auto const& p = lib[i];
-            if (p.mode != st.mode || p.mini != (int)st.mini || p.speed != st.speed || !phraseAllowed(p) || p.entryGs != st.gs || usedCount[i]) continue;
-            double w = std::exp(-0.8 * std::abs(p.band - d));
-            if (p.whole && !first) w *= 0.3;
-            pool.push_back({ i, w });
-        }
-        for (int a = 0; a < 8 && !pool.empty(); a++) {
-            double tot = 0; for (auto& pw : pool) tot += pw.second; if (tot <= 0) break;
-            int idx = R.weighted(pool);
-            if (tryPhrase(idx)) return true;
-            for (auto& pw : pool) if (pw.first == idx) pw.second = 0;
+
+    // ---------------- input solver (cube / robot) ----------------
+    // Runs forward without input; whenever the player would die, it tries every earlier tap time (every 2 ticks,
+    // and for the robot three hold lengths) and keeps the middle of the widest window of tap times that survive.
+    // The narrowest window used is what the difficulty limits.
+    struct Solved { Seq seq; int minWin = INT_MAX; int taps = 0; };
+    bool solve(double xEnd, Solved& out) {
+        State s = st; out = {};
+        std::vector<State> traj; traj.reserve(TPS * 8);
+        static const std::vector<int> TAP = { 3 }, ROBOT_HOLDS = { 3, 22, 62 };
+        auto const& holds = s.mode == ROBOT ? ROBOT_HOLDS : TAP;
+        constexpr int STEPC = 2;
+        for (int iter = 0; iter < 48; iter++) {
+            traj.clear(); State f = s; bool died = false;
+            while (f.x < xEnd && (int)traj.size() < TPS * 8) { traj.push_back(f); step(f, 0, W, margin, Q); if (f.dead) { died = true; break; } }
+            if (!died) { out.seq.insert(out.seq.end(), traj.size(), (uint8_t)0); return true; }
+            int T = (int)traj.size();
+            int look = std::min(T, (int)(TPS * 0.75)), horizon = (int)(TPS * 0.45);
+            int bestW = 0, bestT = -1, bestH = 0, fbScore = -1, fbT = -1, fbH = 0;
+            for (int h : holds) {
+                int run = 0, runEnd = -1;
+                // a tap time works if the player gets well past the spot where it died (later dangers are the
+                // next decision's problem)
+                double clearX = std::min(xEnd, traj[T - 1].x + 48);
+                for (int t = T - look; t < T; t += STEPC) {
+                    State c = traj[t]; int k = 0, limit = (T - t) + horizon;
+                    for (; k < limit && c.x < clearX; k++) { step(c, k < h ? 1 : 0, W, margin, Q); if (c.dead) break; }
+                    bool ok = !c.dead;
+                    int score = ok ? 1 << 20 : t + k;
+                    if (!ok && score > fbScore) { fbScore = score; fbT = t; fbH = h; }
+                    if (ok) { run++; runEnd = t; if (run * STEPC > bestW) { bestW = run * STEPC; bestT = runEnd - ((run - 1) / 2) * STEPC; bestH = h; } }
+                    else run = 0;
+                }
+            }
+            int t, h;
+            if (bestT >= 0) { t = bestT; h = bestH; out.minWin = std::min(out.minWin, bestW); }
+            else if (fbT >= 0 && fbScore > T + 10) { t = fbT; h = fbH; out.minWin = std::min(out.minWin, STEPC); }   // only progress: needs a follow-up tap soon
+            else {
+                if (getenv("GDGEN_DEBUG")) { Obj* k = W.at(f.killer); fprintf(stderr, "  death at x=%.1f y=%.1f vy=%.0f by id=%d (%.0f,%.0f) T=%d start x=%.1f y=%.1f g=%d\n", f.x, f.y, f.vy, k ? k->id : f.killer, k ? k->x : 0, k ? k->y : 0, T, s.x, s.y, s.grounded); }
+                return false;
+            }
+            out.seq.insert(out.seq.end(), (size_t)t, (uint8_t)0);
+            s = traj[t];
+            for (int k = 0; k < h; k++) { step(s, 1, W, margin, Q); out.seq.push_back(1); if (s.dead) return false; }
+            out.taps++;
         }
         return false;
     }
-    bool firstPlaced = false;
-    bool tryFirstPhrase() { firstPlaced = pickAndPlace(true); return firstPlaced; }
-    // fill one section with phrases
-    void section(double endTick) {
-        bool first = !firstPlaced; firstPlaced = false;
-        while (tick < endTick || first) {
-            if (!pickAndPlace(first)) break;   // nothing else fits this state: end the section here, no empty filler
-            first = false;
-        }
-        if (first) cruiseTo(st.x + 4 * U);    // only at the very start of a level
+    // smallest acceptable timing window (ticks of 1/240 s) for a difficulty
+    int minWindow() const { return (int)std::round(lerp(34, 9)); }
+
+    // ---------------- cube / robot: terrain walk ----------------
+    // Like the early main levels: the floor rises and falls in long block structures, pits of ground spikes are
+    // crossed on planks or pillars, spikes sit on the terrain, orbs and pads lift you over walls. Every segment is
+    // built, then solved; a segment whose timing window is too tight for the difficulty is thrown away.
+    int H = 0;        // terrain height in blocks at the build column
+    int tc = 0;       // next terrain column to build
+    double jumpV() const { return params(st).jump; }
+    double jumpHeight() const { double v = jumpV(), g = params(st).g; return st.mode == ROBOT ? v * 0.275 + v * v / (2 * g) : v * v / (2 * g); }
+    double jumpLen() const { double v = jumpV(), g = params(st).g; return st.vx * 2 * v / g; }
+    int maxStepUp() const { return std::max(1, (int)std::floor((jumpHeight() - 8) / U)); }
+    int maxGap() const { return std::clamp((int)std::floor((jumpLen() - 20) / U), 1, 5); }
+    void terrain(Build& b, int c, int h) { for (int r = 1; r <= h; r++) put(b, mk::block(c, r)); }
+    void spikesOn(Build& b, int c, int h, int n, bool small) { for (int k = 0; k < n; k++) put(b, small ? mk::sspike(c + k, h * U) : mk::spike(c + k, h * U)); }
+    int groupSize() {
+        int maxN = std::clamp((int)std::floor((jumpLen() - 40) / U), 1, 3);
+        if (d <= 2) maxN = std::min(maxN, 2);
+        return std::min(maxN, R.weighted<int>({ { 1, 0.45 }, { 2, 0.4 }, { 3, 0.15 + 0.2 * t01 } }));
     }
 
-    // ---- portals between sections ----
+    // flat terrain with spike groups on it
+    int segRun(Build& b, int c, int& h) {
+        int len = R.integer((int)lerp(5, 4), (int)lerp(10, 7));
+        for (int k = 0; k < len; k++) terrain(b, c + k, h);
+        int groups = R.weighted<int>({ { 0, lerp(0.35, 0.05) }, { 1, 0.5 }, { 2, 0.15 + 0.3 * t01 } });
+        int at = c + R.integer(2, 3);
+        for (int g = 0; g < groups && at < c + len - 1; g++) {
+            int n = std::min(groupSize(), c + len - 1 - at);
+            if (n <= 0) break;
+            spikesOn(b, at, h, n, d >= 2 && R.chance(0.15));
+            at += n + R.integer(std::max(2, (int)(jumpLen() / U) - 1), (int)(jumpLen() / U) + 2);
+        }
+        return len;
+    }
+    // the terrain steps up or down
+    int segStep(Build& b, int c, int& h) {
+        int maxH = st.mode == ROBOT ? 6 : 5;
+        bool up = h == 0 || (h < maxH && R.chance(0.55));
+        int nh = up ? std::min(maxH, h + R.integer(1, std::min(maxStepUp(), d >= 3 ? 2 : 1))) : R.integer(0, h - 1);
+        h = nh;
+        int len = R.integer(3, 6);
+        for (int k = 0; k < len; k++) terrain(b, c + k, h);
+        if (len >= 5 && d >= 3 && R.chance(0.4)) spikesOn(b, c + len - 2, h, 1, false);
+        return len;
+    }
+    // a pit of ground spikes crossed on planks or pillars
+    int segPit(Build& b, int c, int& h) {
+        bool planks = R.chance(0.55);
+        int len = R.integer(4, (int)lerp(8, 14));
+        int cc = c, curH = std::max(h, 1);
+        std::vector<int> stoneCols;
+        while (true) {
+            int gap = R.integer(1, maxGap());
+            if (cc + gap >= c + len) break;
+            cc += gap;
+            int nh = std::clamp(curH + R.integer(-1, std::min(1, maxStepUp())), 1, 5);
+            int w = R.weighted<int>({ { 1, 0.45 }, { 2, 0.4 }, { 3, 0.15 } });
+            for (int j = 0; j < w; j++) {
+                if (planks) put(b, plank(cc + j, nh)); else terrain(b, cc + j, nh);
+                stoneCols.push_back(cc + j);
+            }
+            // now and then a spike on a wider stone
+            if (w >= 2 && d >= 5 && R.chance(0.3)) spikesOn(b, cc + w - 1, nh, 1, true);
+            cc += w; curH = nh;
+        }
+        int end = std::max(cc, c + 2) + 1;   // the landing gap
+        for (int x = c; x < end; x++) if (std::find(stoneCols.begin(), stoneCols.end(), x) == stoneCols.end() || planks) put(b, mk::gspike(x, 0));
+        h = std::clamp(curH + R.integer(-1, 0), 0, 5);
+        return end - c;
+    }
+    // a pit too long to jump, with an orb above it; or a wall with an orb in front
+    int segOrb(Build& b, int c, int& h) {
+        if (!cfg.features.orbYellow && !cfg.features.orbPink) return 0;
+        int orbId = cfg.features.orbPink && (!cfg.features.orbYellow || R.chance(0.25)) ? ORB_P : ORB_Y;
+        terrain(b, c, h); terrain(b, c + 1, h);
+        if (R.chance(0.45)) {
+            int nh = std::min(6, h + (orbId == ORB_P ? 2 : 3));
+            put(b, mk::orb(orbId, (c + 1) * U + 15, h * U + 75));
+            int len = R.integer(3, 5);
+            for (int k = 0; k < len; k++) terrain(b, c + 3 + k, nh);
+            h = nh; return 3 + len;
+        }
+        int n = orbId == ORB_P ? 3 : R.integer(4, 5);
+        for (int k = 0; k < n; k++) { terrain(b, c + 2 + k, h); put(b, mk::spike(c + 2 + k, h * U)); }
+        put(b, mk::orb(orbId, (c + 2) * U + 15, h * U + (R.chance(0.5) ? 75 : 90)));
+        for (int k = 0; k < 3; k++) terrain(b, c + 2 + n + k, h);
+        return 2 + n + 3;
+    }
+    // a pad launching onto high terrain
+    int segPad(Build& b, int c, int& h) {
+        if (!cfg.features.padYellow && !cfg.features.padPink) return 0;
+        bool pink = cfg.features.padPink && (!cfg.features.padYellow || R.chance(0.3));
+        terrain(b, c, h); terrain(b, c + 1, h);
+        put(b, mk::pad(pink ? PAD_P : PAD_Y, c + 1, h * U));
+        int nh = std::min(st.mode == ROBOT ? 7 : 6, h + (pink ? 2 : R.integer(3, 4)));
+        int len = R.integer(3, 6);
+        terrain(b, c + 2, h);
+        for (int k = 0; k < len; k++) terrain(b, c + 3 + k, nh);
+        h = nh; return 3 + len;
+    }
+    // a low ceiling with hanging spikes
+    int segCeiling(Build& b, int c, int& h) {
+        if (d < 3) return 0;
+        int len = R.integer(5, 8), row = h + 5;
+        for (int k = 0; k < len; k++) { terrain(b, c + k, h); put(b, mk::block(c + k, row)); }
+        for (int k = 1; k < len - 1; k += R.integer(2, 3)) put(b, mk::spike(c + k, (row - 1) * U, true));
+        spikesOn(b, c + R.integer(2, len - 3), h, 1, R.chance(0.4));
+        return len;
+    }
+
+    // builds and solves one terrain segment; false if none fits
+    // undo points: the state before each committed terrain segment, and that segment's objects
+    struct Check { State st; size_t held; int tick; int tc, H; double frontier; std::vector<Obj*> objs; };
+    std::vector<Check> checks;
+    bool rollback() {
+        if (checks.empty()) return false;
+        Check c = checks.back(); checks.pop_back();
+        for (Obj* o : c.objs) W.remove(o);
+        st = c.st; held.resize(c.held); tick = c.tick; tc = c.tc; H = c.H; frontier = c.frontier;
+        return true;
+    }
+    bool groundIdea() {
+        using F = int (Gen::*)(Build&, int, int&);
+        std::vector<std::pair<std::pair<F, const char*>, double>> ideas = {
+            { { &Gen::segRun, "run" }, 3.0 }, { { &Gen::segStep, "step" }, 2.0 }, { { &Gen::segPit, "pit" }, 2.0 },
+            { { &Gen::segOrb, "orb" }, 0.35 + 0.7 * t01 }, { { &Gen::segPad, "pad" }, 0.3 + 0.5 * t01 }, { { &Gen::segCeiling, "ceiling" }, 0.3 + 0.6 * t01 },
+        };
+        int c = tc;
+        for (int attempt = 0; attempt < 10; attempt++) {
+            std::pair<F, const char*> pick = attempt < 8 ? R.weighted(ideas) : std::make_pair((F)&Gen::segRun, "run");
+            Build b; int h = H;
+            int len = (this->*(pick.first))(b, c, h);
+            if (len <= 0) { undo(b); continue; }
+            if (attempt >= 8) {   // last resort: plain terrain at the current height
+                undo(b); h = H; len = 4; for (int k = 0; k < len; k++) terrain(b, c + k, h);
+            }
+            Solved sv;
+            double xEnd = (c + len) * U;
+            bool solved = solve(xEnd, sv);
+            if (getenv("GDGEN_DEBUG") && !(solved && (sv.taps == 0 || sv.minWin >= minWindow())))
+                fprintf(stderr, "%s: solved=%d win=%d need=%d taps=%d x=%.0f y=%.0f grounded=%d\n", pick.second, solved, sv.minWin, minWindow(), sv.taps, st.x, st.y, st.grounded);
+            if (solved && (sv.taps == 0 || sv.minWin >= minWindow())) {
+                // commit only the inputs up to a jump before the segment's end: the next segment may need the
+                // player to react earlier than this one did (e.g. jump onto a step right at the boundary)
+                double xCommit = (c + len) * U - jumpLen() - 2 * U;
+                Seq part; State s = st;
+                for (uint8_t hh : sv.seq) { if (s.x >= xCommit) break; step(s, hh, W, margin, Q); part.push_back(hh); }
+                Check ck{ st, held.size(), tick, tc, H, frontier, b.objs };
+                if (!commit(part)) { undo(b); continue; }
+                checks.push_back(std::move(ck));
+                if (checks.size() > 6) checks.erase(checks.begin());
+                tc = c + len; H = h; frontier = std::max(frontier, (c + len) * U);
+                use[std::string(MODE_NAMES[st.mode]) + " " + pick.second]++;
+                return true;
+            }
+            undo(b); use[std::string("~failed ") + pick.second]++;
+        }
+        if (getenv("GDGEN_DEBUG")) fprintf(stderr, "stuck: x=%.1f y=%.1f vy=%.1f grounded=%d H=%d tc=%d c=%d frontier=%.0f dead=%d\n", st.x, st.y, st.vy, st.grounded, H, tc, c, frontier, st.dead);
+        return false;
+    }
+
+    // ---------------- flying / flipping modes: path first, then the level around it ----------------
+    struct PathPt { double x, y; };
+    double clearance() const { return lerp(52, 26) * (st.mini ? 0.85 : 1.0); }
+    double areaTop(int mode) const { return bound(mode); }
+
+    // flies a random smooth path to xEnd and returns the inputs and the trajectory
+    bool flyPath(double xEnd, Seq& seq, std::vector<PathPt>& path) {
+        State s = st; Steer m; double top = areaTop(s.mode), hs = params(s).hs;
+        double lo = hs + 40, hi = top - hs - 40;
+        double nextChange = s.x;
+        int waveRun = 0, waveHold = 0;
+        for (int i = 0; s.x < xEnd && i < TPS * 30; i++) {
+            if (s.x >= nextChange) {
+                m.tgt = R.range(lo, hi);
+                nextChange = s.x + R.range(lerp(220, 90), lerp(420, 200)) * (s.vx / SPEED_VX[1]);
+            }
+            int h;
+            if (s.mode == WAVE) {   // the wave flies zigzags: straight diagonal runs of random length
+                if (waveRun <= 0) {
+                    bool canUp = s.y < hi - 20, canDown = s.y > lo + 20;
+                    bool up = canUp && (!canDown || R.chance(0.5));
+                    waveHold = (up == (s.gs > 0)) ? 1 : 0;
+                    waveRun = (int)(R.range(lerp(0.35, 0.12), lerp(0.8, 0.35)) * TPS);
+                }
+                waveRun--;
+                h = waveHold;
+                double yNext = s.y + ((waveHold ? 1 : -1) * s.gs) * s.vx * params(s).slope * DT * 3;
+                if (yNext > hi + 25 || yNext < lo - 25) { waveHold ^= 1; h = waveHold; }
+            } else h = steer(s, m, i);
+            step(s, h, W, margin, Q); seq.push_back(h);
+            if (s.dead) return false;
+            path.push_back({ s.x, s.y });
+        }
+        return true;
+    }
+    // blocks and spikes around a flown path: floor and ceiling structures that follow it at a safe distance
+    void buildAround(Build& b, std::vector<PathPt> const& path, int mode, double clr) {
+        if (path.empty()) return;
+        double hs = params(st).hs, top = areaTop(mode);
+        int c0 = colOf(path.front().x) + 1, c1 = colOf(path.back().x) - 1;
+        if (c1 <= c0) return;
+        int n = c1 - c0 + 1;
+        std::vector<double> ymin(n, 1e9), ymax(n, -1e9);
+        for (auto const& p : path) {
+            int a = colOf(p.x - hs - 3) - c0, z = colOf(p.x + hs + 3) - c0;
+            for (int k = std::max(0, a); k <= std::min(n - 1, z); k++) { ymin[k] = std::min(ymin[k], p.y); ymax[k] = std::max(ymax[k], p.y); }
+        }
+        // structures in runs of a few columns, each run as low / high as the whole run allows
+        int maxRows = (int)(top / U);
+        std::vector<int> floorRows(n, 0), ceilRows(n, 0);
+        for (int k = 0; k < n;) {
+            int len = std::min(n - k, R.integer(2, 5));
+            double lo = 1e9, hiY = -1e9;
+            for (int j = k; j < k + len; j++) { lo = std::min(lo, ymin[j]); hiY = std::max(hiY, ymax[j]); }
+            int fr = (int)std::floor((lo - hs - clr) / U), cr = (int)std::floor((top - (hiY + hs + clr)) / U);
+            fr = std::clamp(fr, 0, maxRows); cr = std::clamp(cr, 0, maxRows);
+            if (R.chance(0.15)) fr = 0;          // open stretches now and then
+            if (R.chance(0.15)) cr = 0;
+            for (int j = k; j < k + len; j++) { floorRows[j] = fr; ceilRows[j] = cr; }
+            k += len;
+        }
+        for (int k = 0; k < n; k++) {
+            int c = c0 + k;
+            for (int r = 1; r <= floorRows[k]; r++) put(b, mk::block(c, r));
+            for (int r = 0; r < ceilRows[k]; r++) put(b, mk::block(c, maxRows - r));
+            // spikes where there is room for them and still the clearance above
+            double floorTop = floorRows[k] * U, roomBelow = ymin[k] - hs - floorTop;
+            if (floorRows[k] > 0 && roomBelow > clr + 16 && R.chance(lerp(0.25, 0.6))) put(b, mk::spike(c, floorTop));
+            double ceilBot = top - ceilRows[k] * U, roomAbove = ceilBot - (ymax[k] + hs);
+            if (ceilRows[k] > 0 && roomAbove > clr + 16 && R.chance(lerp(0.25, 0.6))) put(b, mk::spike(c, ceilBot, true));
+        }
+    }
+    // ball and spider: random flips first, then hazards on the side the player is not on
+    bool flipPath(double xEnd, Seq& seq, std::vector<PathPt>& path) {
+        State s = st; double nextFlip = s.x + R.range(60, 150);
+        for (int i = 0; s.x < xEnd && i < TPS * 30; i++) {
+            int h = 0;
+            if (s.x >= nextFlip && s.grounded) { h = 1; nextFlip = s.x + R.range(lerp(150, 70), lerp(330, 170)) * (s.vx / SPEED_VX[1]); }
+            step(s, h, W, margin, Q); seq.push_back(h);
+            if (s.dead) return false;
+            path.push_back({ s.x, s.y });
+        }
+        return true;
+    }
+    void buildFlipHazards(Build& b, std::vector<PathPt> const& path, int mode) {
+        double hs = params(st).hs, top = areaTop(mode);
+        int c0 = colOf(path.front().x) + 2, c1 = colOf(path.back().x) - 1;
+        int maxRows = (int)(top / U);
+        // which side the player is on in each column (0 floor, 1 ceiling, -1 moving)
+        std::map<int, int> side;
+        for (auto const& p : path) {
+            int a = colOf(p.x - hs - 6), z = colOf(p.x + hs + 6);
+            int sd = p.y < hs + 2 ? 0 : p.y > top - hs - 2 ? 1 : -1;
+            for (int c = a; c <= z; c++) { auto it = side.find(c); if (it == side.end()) side[c] = sd; else if (it->second != sd) it->second = -1; }
+        }
+        for (int c = c0; c <= c1; c++) {
+            auto it = side.find(c); if (it == side.end() || it->second < 0) continue;
+            bool onFloor = it->second == 0;
+            if (!R.chance(lerp(0.35, 0.7))) continue;
+            if (!cellFree(c, onFloor ? maxRows : 1)) continue;
+            if (R.chance(0.25) && d >= 3) {   // a short wall from the other side
+                int h = R.integer(1, std::max(1, maxRows - 4));
+                for (int r = 0; r < h; r++) put(b, mk::block(c, onFloor ? maxRows - r : r + 1));
+            } else put(b, onFloor ? mk::spike(c, top, true) : mk::spike(c, 0));
+        }
+    }
+    // one whole section of a flying / flipping mode
+    bool airSection(double xEnd) {
+        for (int attempt = 0; attempt < 6; attempt++) {
+            Seq seq; std::vector<PathPt> path;
+            double from = std::max(st.x, frontier + U);
+            if (!cruiseTo(from, 75)) return false;
+            bool flip = st.mode == BALL || st.mode == SPIDER;
+            if (!(flip ? flipPath(xEnd, seq, path) : flyPath(xEnd, seq, path))) continue;
+            Build b;
+            double clr = clearance() + attempt * 6;
+            buildAround(b, path, st.mode, flip ? clr * 0.8 : clr);
+            if (flip) buildFlipHazards(b, path, st.mode);
+            if (commit(seq)) { frontier = std::max(frontier, b.x1); use[std::string(MODE_NAMES[st.mode]) + " path"]++; return true; }
+            undo(b); use[std::string("~path failed ") + MODE_NAMES[st.mode]]++;
+        }
+        return false;
+    }
+
+    // ---------------- sections, portals, pacing ----------------
+    void groundSection(double endTick) {
+        H = 0; tc = colOf(std::max(frontier, st.x)) + 3; checks.clear();
+        int fails = 0, rollbacks = 0;
+        while (tick < endTick && fails < 6) {
+            if (groundIdea()) { fails = 0; continue; }
+            fails++;
+            // nothing new fits: play out what is built, or undo the last segment if that is a dead end
+            Solved sv;
+            if (solve(std::max(st.x, tc * U) + 3 * U, sv) && commit(sv.seq)) {
+                H = 0; frontier = std::max(frontier, st.x); tc = std::max(tc, colOf(st.x) + 2); checks.clear();
+            } else if (rollbacks < 12 && rollback()) rollbacks++;
+            else break;
+        }
+        // come back down to the ground before whatever comes next, and play out the last segment
+        if (H > 0) { Build b; int len = R.integer(2, 3); for (int k = 0; k < len; k++) terrain(b, tc + k, H); tc += len; frontier = std::max(frontier, tc * U); H = 0; }
+        Solved sv;
+        while (!(solve(frontier + 2 * U, sv) && commit(sv.seq))) if (!rollback()) break;
+        cruiseTo(frontier + U);
+    }
     double transition(Spec const& next) {
         State cur = st; struct PT { int id; Eff eff; }; std::vector<PT> list;
         bool groundNext = groundMode(next.mode);
@@ -673,12 +845,11 @@ struct Gen {
         if (gsNow != wantGs) { Eff e; e.gs = wantGs; list.push_back({ wantGs < 0 ? GRAV_F : GRAV_N, e }); }
         if (next.mini != cur.mini) { Eff e; e.mini = next.mini; list.push_back({ next.mini ? MINI : BIG, e }); }
         if (list.empty()) return NIL;
-        // the flying area is centred on the portal: keep portals low so it sits on the ground, like our phrases expect
-        double maxY = (next.mode == BALL || next.mode == SPIDER) ? 125 : 155;
-        if (!cruiseTo(std::max(st.x, lastEnd) + 2 * U, 60)) return NIL;
+        // the flying area is centred on the portal: keep portals low so it sits on the ground
+        double maxY = (next.mode == BALL || next.mode == SPIDER) ? 120 : 150;
+        if (!cruiseTo(std::max(st.x, frontier) + 2 * U, 60)) { if (getenv("GDGEN_DEBUG")) fprintf(stderr, "transition: cruise failed x=%.0f frontier=%.0f y=%.1f\n", st.x, frontier, st.y); return NIL; }
         double lastX = 0, x0 = st.x;
-        for (size_t j = 0; j < list.size(); j++) {
-            auto& pt = list[j];
+        for (auto& pt : list) {
             double px = std::floor(st.x / U) * U + 2 * U + 15;
             if (!cruiseTo(px - 15 - params(st).hs - 18, 60)) return NIL;
             double HH = pt.eff.speed >= 0 ? 22 : 38, py = st.y;
@@ -688,15 +859,13 @@ struct Gen {
             W.add(mk::portal(pt.id, px, y, pt.eff)); lastX = px;
         }
         if (!cruiseTo(lastX + 15 + params(st).hs + 4, 60)) return NIL;
-        lastEnd = std::max(lastEnd, lastX + 30);
+        frontier = std::max(frontier, lastX + 30);
         return x0;
     }
-
-    // ---- pacing ----
     std::vector<int> pacedModes() const {
         std::vector<int> out;
         for (int m : allowedModes) {
-            bool ok = !cfg.mainPacing || m == CUBE || m == SHIP || (d >= 6 && (m == BALL || m == UFO || m == WAVE)) || d >= 7;
+            bool ok = !cfg.mainPacing || m == CUBE || m == SHIP || (d >= 4 && (m == BALL || m == UFO)) || (d >= 6 && m == WAVE) || d >= 7;
             if (ok) out.push_back(m);
         }
         return out.empty() ? allowedModes : out;
@@ -706,33 +875,38 @@ struct Gen {
         auto P = profileFor(d);
         double avg = 60.0 / P.changesPerMin;
         double mean = mode == CUBE ? 2 * P.cubeShare * avg : 2 * (1 - P.cubeShare) * avg;
-        return std::max(2.0, mean * R.range(0.6, 1.4));
+        return std::clamp(mean * R.range(0.6, 1.4), 3.0, 30.0);
     }
     Spec nextSpec() {
         auto P = profileFor(d); auto modes = pacedModes();
         double perChange = 1.0 / std::max(0.5, P.changesPerMin);
-        // candidate states, each only if the library has phrases for it
         std::vector<std::pair<int, double>> cands; std::vector<Spec> specs;
-        static const double SHARE[MODE_COUNT] = { 0, 0.25, 0.14, 0.12, 0.10, 0.10, 0.06, 0.06 };
+        static const double SHARE[MODE_COUNT] = { 0, 0.30, 0.14, 0.14, 0.10, 0.10, 0.06, 0.06 };
         for (int m : modes) for (int mini = 0; mini < 2; mini++) for (int sp : allowedSpeeds) {
             if (m == st.mode && (bool)mini == st.mini && sp == st.speed) continue;
-            int n = countFor(m, mini, sp); if (n < 2) continue;
             double w;
-            if (!cfg.mainPacing) w = 1;
+            if (!cfg.mainPacing) w = cfg.modes[m].w > 0 ? cfg.modes[m].w : 1;
             else {
                 w = m == CUBE ? (st.mode != CUBE ? (d <= 5 ? 50.0 : 1.5) : 0.0) : SHARE[m] * (st.mode == CUBE ? 4 : 1);
                 if ((bool)mini != st.mini) w *= std::min(0.9, P.miniPerMin * perChange * 0.6);
-                if (sp != st.speed) w *= std::min(1.0, P.speedPerMin * perChange) * (cfg.speedChange > 0 ? 1 : 0);
-                if (mini && cfg.mini <= 0) w = 0;
+                if (sp != st.speed) w *= std::min(1.0, P.speedPerMin * perChange);
             }
-            w *= std::min(1.0, n / 3.0);     // states with very few phrases come up less (they would repeat)
+            if (mini && cfg.mini <= 0) w = 0;
+            if (sp != st.speed && cfg.speedChange <= 0) w = 0;
             if (w <= 0) continue;
             Spec s; s.mode = m; s.mini = mini; s.speed = sp; s.flip = false;
             if (flying(m) && d >= 5 && cfg.flip > 0 && R.chance(cfg.flip)) s.flip = true;
             specs.push_back(s); cands.push_back({ (int)specs.size() - 1, w });
         }
-        if (cands.empty()) { Spec s; s.mode = CUBE; s.speed = st.speed; return s; }
+        if (cands.empty()) { Spec s; s.mode = st.mode == CUBE && modes.size() > 1 ? modes[1] : CUBE; s.speed = st.speed; return s; }
         return specs[R.weighted(cands)];
+    }
+    void fillSection(double endTick) {
+        if (groundMode(st.mode) && st.mode != BALL && st.mode != SPIDER) groundSection(endTick);
+        else {
+            double secs = std::max(1.0, (endTick - tick) / (double)TPS);
+            if (!airSection(st.x + secs * st.vx)) cruiseTo(st.x + 4 * U);
+        }
     }
 
     void run() {
@@ -740,26 +914,27 @@ struct Gen {
         if (allowedModes.empty()) allowedModes.push_back(CUBE);
         for (int k = 0; k < 5; k++) if (cfg.speeds[k]) allowedSpeeds.push_back(k);
         if (std::find(allowedSpeeds.begin(), allowedSpeeds.end(), 1) == allowedSpeeds.end()) allowedSpeeds.push_back(1);
-        usedCount.assign(phrases().size(), 0);
-        int mode0 = cfg.startMode >= 0 && cfg.startMode < MODE_COUNT && countFor(cfg.startMode, false, 1) ? cfg.startMode : CUBE;
-        spec0.mode = mode0; spec0.speed = 1; spec0.mini = false; spec0.flip = false; spec0.mirror = false;
+        int mode0 = cfg.startMode >= 0 && cfg.startMode < MODE_COUNT ? cfg.startMode : CUBE;
+        if (std::find(allowedModes.begin(), allowedModes.end(), mode0) == allowedModes.end()) mode0 = allowedModes[0];
+        spec0.mode = mode0; spec0.speed = 1;
         st = newState(spec0);
         colors0 = palette(R, cfg.theme);
-        lastEnd = 4 * U;
+        if (cfg.randomScenery) { bgId = R.integer(1, 59); groundId = R.integer(1, 22); }
+        else { bgId = cfg.bgId; groundId = cfg.groundId; }
+        frontier = 6 * U;
         double totalTicks = std::max(10, cfg.length) * (double)TPS;
         for (int guard = 0; guard < 200; guard++) {
             double endTick = std::min(tick + sectionSeconds(st.mode) * TPS, std::max(tick + 2.0 * TPS, totalTicks));
             Section sec{ st.mode, st.speed, st.mini, st.gs < 0, st.mirror, st.x, 0, tick, 0 };
-            section(endTick);
+            fillSection(endTick);
             sec.x1 = st.x; sec.t1 = tick; sections.push_back(sec);
             if (tick >= totalTicks - TPS) break;
-            // a portal only stays if the first phrase after it fits; otherwise undo it and try another state
             bool moved = false;
             for (int attempt = 0; attempt < 6 && !moved; attempt++) {
-                size_t objs0 = W.objs.size(); State st0 = st; size_t hl0 = held.size(); int tick0 = tick; double end0 = lastEnd;
+                size_t objs0 = W.objs.size(); State st0 = st; size_t hl0 = held.size(); int tick0 = tick; double fr0 = frontier;
                 Spec next = nextSpec();
                 double tx = transition(next);
-                if (!isNil(tx) && tryFirstPhrase()) {
+                if (!isNil(tx)) {
                     moved = true;
                     if (cfg.colorTriggers) {
                         Pal pal = palette(R, cfg.theme);
@@ -768,46 +943,90 @@ struct Gen {
                     }
                 } else {
                     for (size_t k = objs0; k < W.objs.size(); k++) W.remove(&W.objs[k]);
-                    st = st0; held.resize(hl0); tick = tick0; lastEnd = end0;
+                    st = st0; held.resize(hl0); tick = tick0; frontier = fr0;
                 }
             }
             if (!moved) cruiseTo(st.x + 4 * U);
         }
-        // runway and the end of the level
-        cruiseTo(std::max(st.x, lastEnd) + 6 * U, 60);
-        endX = std::floor(st.x / U) * U + 4 * U + 15;
-        W.add(mk::trig(END, endX, 105));
-        cruiseTo(endX + 6 * U, 60);
+        // the end: back on the ground if possible, then a calm runway into the end wall (no end trigger: that one
+        // makes the player float away before reaching the wall)
+        if (!groundMode(st.mode) || st.gs < 0) {
+            Spec s; s.mode = CUBE; s.speed = st.speed; s.mini = false;
+            if (std::find(allowedModes.begin(), allowedModes.end(), CUBE) != allowedModes.end()) transition(s);
+        }
+        cruiseTo(std::max(st.x, frontier) + 4 * U, 60);
+        endX = std::floor(st.x / U) * U + 10 * U;
+        cruiseTo(endX + 4 * U, 60);
     }
 
-    // ---------- block style: every block of a level in one set, edges and corners fitted ----------
+    // ---------------- decoration: classic style (levels 1-9) ----------------
     void decorate() {
+        // block tiling, measured from the levels: outline on every open side
         static const std::map<std::string, std::array<int, 4>> AUTOTILE = {
             { "0000", { 1, 0, 0, 0 } }, { "1111", { 5, 0, 0, 0 } }, { "1101", { 2, 0, 0, 1 } }, { "0111", { 2, 0, 0, 0 } },
             { "1110", { 2, 270, 0, 0 } }, { "1011", { 2, 90, 0, 0 } }, { "1010", { 7, 0, 0, 0 } }, { "0101", { 7, 90, 0, 0 } },
             { "0110", { 3, 0, 0, 0 } }, { "0011", { 3, 0, 1, 0 } }, { "1100", { 3, 0, 0, 1 } }, { "1001", { 3, 0, 1, 1 } },
-            { "0010", { 6, 0, 0, 0 } }, { "0001", { 6, 90, 0, 0 } }, { "1000", { 6, 180, 0, 0 } }, { "0100", { 6, 270, 0, 0 } },
+            { "0010", { 6, 0, 0, 0 } }, { "0001", { 6, 90, 0, 0 } }, { "1000", { 6, 0, 0, 1 } }, { "0100", { 6, 270, 0, 0 } },
         };
-        if (cfg.plainBlocks) return;
-        std::map<std::pair<int, int>, Obj*> cells; std::set<std::pair<int, int>> solidCells;
-        auto cellOf = [](double v) { return (int)std::floor(v / U); };
+        std::map<std::pair<int, int>, Obj*> cells;
+        std::set<std::pair<int, int>> solid, busy;
         for (auto& o : W.objs) {
-            if (o.gone || o.cat != SOLID) continue;
-            bool full = o.id == BLOCK && std::fabs(o.hb.x1 - o.hb.x0 - 30) < 0.5 && std::fabs(o.hb.y1 - o.hb.y0 - 30) < 0.5;
-            bool aligned = std::fabs(std::fmod(o.x - 15, U)) < 0.5 && std::fabs(std::fmod(o.y - 15 + 3000, U)) < 0.5;
-            std::pair<int, int> c{ cellOf(o.x), cellOf(o.y) };
-            if (o.sl || (o.hb.x1 - o.hb.x0 >= 29 && o.hb.y1 - o.hb.y0 >= 29)) solidCells.insert(c);
-            if (full && aligned) cells[c] = &o;
+            if (o.gone || !o.hasHb) continue;
+            std::pair<int, int> c{ colOf(o.x), (int)std::floor(o.y / U) };
+            busy.insert(c);
+            if (o.cat == SOLID && o.id == BLOCK) { solid.insert(c); cells[c] = &o; }
         }
-        auto has = [&](int cx, int cy) { return solidCells.count({ cx, cy }) > 0; };
+        auto has = [&](int cx, int cy) { return solid.count({ cx, cy }) > 0; };
+        // floating one-block-high platforms: like the early levels, some are built from the plain outlined block
+        std::set<std::pair<int, int>> plainRow;
         for (auto& [k, o] : cells) {
             auto [cx, cy] = k;
-            std::string sig; sig += has(cx, cy + 1) ? '1' : '0'; sig += has(cx + 1, cy) ? '1' : '0'; sig += has(cx, cy - 1) ? '1' : '0'; sig += has(cx - 1, cy) ? '1' : '0';
-            // a block resting on the ground counts as connected below
-            if (cy == 0) sig[2] = '1';
-            auto t = AUTOTILE.at(sig); o->vid = t[0]; o->rot = t[1]; o->fx = t[2]; o->fy = t[3];
+            if (cy == 0 || has(cx - 1, cy) || plainRow.count(k)) continue;
+            int e = cx; bool thin = true;
+            while (has(e, cy)) { if (has(e, cy + 1) || has(e, cy - 1)) thin = false; e++; }
+            if (thin && e - cx <= 8 && R.chance(0.45)) for (int x = cx; x < e; x++) plainRow.insert({ x, cy });
         }
+        if (!cfg.plainBlocks) {
+            for (auto& [k, o] : cells) {
+                auto [cx, cy] = k;
+                std::string sig; sig += has(cx, cy + 1) ? '1' : '0'; sig += has(cx + 1, cy) ? '1' : '0'; sig += has(cx, cy - 1) || cy == 0 ? '1' : '0'; sig += has(cx - 1, cy) ? '1' : '0';
+                if (plainRow.count(k)) sig = "0000";
+                auto t = AUTOTILE.at(sig); o->vid = t[0]; o->rot = t[1]; o->fx = t[2]; o->fy = t[3];
+            }
+        }
+        if (!cfg.decoration) return;
+        double last = endX + 4 * U;
+        // the spiky ground silhouettes (18-21), in rows along open ground
+        static const int GD_IDS[4] = { 18, 19, 20, 21 }; static const double GD_Y[4] = { 19, 19, 13, 7 };
+        for (int c = 2; c * U < last;) {
+            bool open = true;
+            for (int k = 0; k < 3; k++) if (busy.count({ c + k, 0 }) || has(c + k, 0)) open = false;
+            if (open && R.chance(0.22)) {
+                int len = R.integer(2, 6);
+                for (int k = 0; k < len && !busy.count({ c + k, 0 }); k++) { int t = R.integer(0, 3); W.add(deco(GD_IDS[t], (c + k) * U + 15, GD_Y[t])); }
+                c += len + R.integer(2, 6);
+            } else c++;
+        }
+        // rods on top of tall structures
+        for (auto& [k, o] : cells) {
+            auto [cx, cy] = k;
+            if (!has(cx, cy + 1) && cy >= 2 && !busy.count({ cx, cy + 1 }) && R.chance(0.05)) {
+                int t = R.integer(0, 2); static const int RID[3] = { ROD_L, ROD_M, ROD_S }; static const double RY[3] = { 21, 14, 7 };
+                W.add(deco(RID[t], cx * U + 15, (cy + 1) * U + RY[t]));
+            }
+        }
+        // faces hanging from planks on a short rod, like the stepping stones of the first levels
+        for (auto& o : W.objs) {
+            if (o.gone || o.id != PLANK) continue;
+            int cx = colOf(o.x), cy = (int)std::floor(o.y / U);
+            if (cy < 2 || busy.count({ cx, cy - 1 }) || busy.count({ cx, cy - 2 }) || !R.chance(0.35)) continue;
+            W.add(deco(ROD_S, o.x, o.y - 12, 0, 1));
+            W.add(deco(37, o.x, o.y - 28.2));
+        }
+        // the end of the level: deco right up to the end wall, so the level is as long as the runway
+        W.add(deco(18, endX + 2 * U + 15, 19));
     }
+
     bool replayAll(int& killer) {
         State s = newState(spec0); std::vector<Obj*> q;
         for (size_t t = 0; t < held.size(); t++) { step(s, held[t], W, 0, q); if (s.dead) { killer = s.killer; return false; } }
@@ -828,13 +1047,16 @@ struct Gen {
     }
     std::string levelString() {
         std::string cols = rgbStr(1000, colors0.bg) + "|" + rgbStr(1001, colors0.gr) + "|" + rgbStr(1009, colors0.gr) + "|" + rgbStr(1002, { 255, 255, 255 }) + "|" + rgbStr(1004, { 255, 255, 255 }) + "|";
-        std::string out = "kS38," + cols + ",kA13,0,kA15,0,kA16,0,kA14,,kA6," + std::to_string(cfg.bgId) + ",kA7," + std::to_string(cfg.groundId) +
+        // P1 / P2 colour channels as the main levels set them: the player's colours, blending on (the ground
+        // silhouettes and faces use P1 and glow almost white on the background)
+        cols += "1_76_2_124_3_175_11_255_12_255_13_255_4_-1_6_1005_5_1_7_1_15_1_18_0_8_1|1_0_2_187_3_187_11_255_12_255_13_255_4_-1_6_1006_5_1_7_1_15_1_18_0_8_1|";
+        std::string out = "kS38," + cols + ",kA13,0,kA15,0,kA16,0,kA14,,kA6," + std::to_string(bgId) + ",kA7," + std::to_string(groundId) +
             ",kA17,0,kA18,0,kS39,0,kA2," + std::to_string(spec0.mode) + ",kA3," + (spec0.mini ? "1" : "0") + ",kA8,0,kA4," + std::to_string(SPEED_HEADER[spec0.speed]) +
             ",kA9,0,kA10,0,kA11," + (spec0.flip && !groundMode(spec0.mode) ? "1" : "0") + ";";
         out.reserve(W.objs.size() * 40);
         for (auto& o : W.objs) {
             if (o.gone) continue;
-            out += "1," + std::to_string(o.vid ? o.vid : o.id) + ",2," + fmt(o.x) + ",3," + fmt(o.y + 90 - 90);
+            out += "1," + std::to_string(o.vid ? o.vid : o.id) + ",2," + fmt(o.x) + ",3," + fmt(o.y);
             if (o.fx) out += ",4,1";
             if (o.fy) out += ",5,1";
             if (o.rot) out += ",6," + std::to_string(o.rot);

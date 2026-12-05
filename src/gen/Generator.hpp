@@ -46,6 +46,7 @@ struct Config {
     int theme = 0;                // 0 vivid, 1 neon, 2 pastel, 3 dark, 4 mono, 5 classic blue
     bool colorTriggers = true;
     int bgId = 1, groundId = 1;
+    bool randomScenery = false;   // pick the background and ground from the seed
     bool sync = true;
     double bpm = 130, offset = 0;
     int sub = 2;
